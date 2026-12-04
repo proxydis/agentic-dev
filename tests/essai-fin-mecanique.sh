@@ -154,6 +154,42 @@ echo 'Timeout' >"$T/jb12/tests.log"; sed -i 's/\tok\t/\trouge\t/' "$T/jb12/etat.
 MECA_REPRISE=$H MECA_ALLEGE=1 mb 12 >"$T/r13.md"
 verifier '[ "$(compte complet)" -eq 1 ] && grep -q "complète : repli, aucun test rouge lisible" "$T/r13.md"' "suite complète, motif au rapport"
 
+# ---------------------------------------------------------------- preuves en réel : sortie2=attente
+echo "14. sortie2=attente : non jouée, commande apres= sautée, sortie 3 ; sortie2=non-joue inchangée"
+cat >"$T/liste-r.txt" <<EOF
+deploiement sortie2=attente | echo "attendre-commit : sortie 2, motif prealable/commit : https://preprod ne sert pas abc1234"; echo "suite"; exit 2
+reel apres=deploiement sortie2=attente | echo joue >>$T/reel-joue
+audit sortie2=non-joue | exit 2
+EOF
+mr() { MECA_DISQUE_MIO=1 MECA_TMP="$T/tmp" MECA_TITRE="Preuves en réel" bash "$M" back "$T/r" origin/x "$T/jr$1" "$T/liste-r.txt"; }
+mr 1 >"$T/rr1.md"; rc=$?
+verifier '[ $rc -eq 3 ] && [ ! -e "$T/reel-joue" ]' "sortie 3 du moteur ; la commande qui en dépend n'est pas jouée"
+verifier 'grep -qF "NON JOUÉ **deploiement**" "$T/rr1.md" && grep -qF "motif : attendre-commit : sortie 2, motif prealable/commit : https://preprod ne sert pas abc1234)" "$T/rr1.md"' \
+  "rapport : non jouée, motif lu en première ligne du journal"
+verifier 'grep -qF "sautée  **reel** : dépend de \`deploiement\`, qui n'"'"'a pas pu tourner : non jouée" "$T/rr1.md"' "apres= : sautée, comptée non jouée"
+verifier 'grep -qF "Verdict : **NON JOUÉ**, 2 commande(s) sur 3 n'"'"'ont pas pu tourner : deploiement reel (ni vert ni rouge)." "$T/rr1.md" && grep -qF "Motif (deploiement) : attendre-commit" "$T/rr1.md"' \
+  "verdict NON JOUÉ, ligne du motif ; sortie2=non-joue (audit) toujours comptée verte"
+verifier 'grep -q "^## Preuves en réel : back, tête" "$T/rr1.md" && grep -qF "non joué **audit**" "$T/rr1.md" && grep -q "^deploiement	non-joue	" "$T/jr1/etat.tsv"' \
+  "titre MECA_TITRE ; état non-joue dans etat.tsv"
+echo "15. attente et rouge : sortie 1 ; motif écrit en dernière ligne (front) ; apres= sur deux commandes"
+cat >"$T/liste-r.txt" <<EOF
+servi sortie2=attente | echo "front : lecture 1, sert 1111111"; echo "front : lecture 2, sert 1111111"; echo "motif : prealable/commit : front front-x.example : sert 1111111, attendu 2222222"; exit 2
+back-servi sortie2=attente | true
+reel-front apres=back-servi,servi sortie2=attente | echo joue >>$T/reel-joue
+lint | exit 1
+EOF
+mr 2 >"$T/rr2.md"; rc=$?
+verifier '[ $rc -eq 1 ] && grep -qF "Verdict : **ROUGE**, 1 commande(s) sur 4 : lint." "$T/rr2.md"' "un rouge l'emporte sur le non joué : sortie 1"
+verifier 'grep -qF "motif : motif : prealable/commit : front front-x.example : sert 1111111, attendu 2222222)" "$T/rr2.md"' \
+  "première ligne sans motif : dernière ligne qui en nomme un"
+verifier '[ ! -e "$T/reel-joue" ] && grep -qF "sautée  **reel-front** : dépend de \`servi\`" "$T/rr2.md"' "apres=a,b : sautée dès que l'une n'est pas verte"
+cat >"$T/liste-r.txt" <<EOF
+deploiement sortie2=attente | true
+reel apres=deploiement sortie2=attente | echo joue >>$T/reel-joue
+EOF
+mr 3 >"$T/rr3.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ -s "$T/reel-joue" ] && grep -qF "Verdict : **VERT** (2 commandes)" "$T/rr3.md"' "tout passe : sortie 0, la dépendante est jouée"
+
 echo
 [ "$ECHECS" -eq 0 ] && echo "TOUT PASSE" || echo "$ECHECS ÉCHEC(S)"
 [ "$ECHECS" -eq 0 ]

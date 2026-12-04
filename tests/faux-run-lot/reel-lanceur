@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Faux lanceurs des preuves en réel pour l'essai de run-lot.sh et de run-reel.sh : même contrat que les lanceurs
+des listes reel-back.txt et reel-front.txt (attente du commit servi, puis preuves) : 0 vert, 1 au moins un critère
+rouge, 2 un préalable manque (motif en première ligne).
+
+    reel-lanceur attendre <back|front>      attente du commit servi
+    reel-lanceur lancer <back|front>        rejeu : rapport.json et rapport.md dans $J, une preuve par carte
+
+Scénario d'un côté : fichier $REEL_SCENARIO/<app>, un mot :
+    vert      tout passe (défaut)
+    rouge     la preuve de la première carte jouée est rouge tant que le fichier $REEL_CORRIGE manque dans le dépôt
+              (le faux claude le crée en lisant le rapport, qui le demande)
+    attente   l'attente du commit sort en 2, motif prealable/commit
+    rouge-carte=<n>[,<n>…]  la preuve de ces cartes est toujours rouge (rejeu final rouge : carte de FIN)
+Chaque appel est noté dans $REEL_APPELS : « <action> <app> cartes=… commit=… commit_back=… cible=… acces=… »."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+action, app = sys.argv[1], sys.argv[2]
+scenario_f = Path(os.environ.get("REEL_SCENARIO", "/nulle-part")) / app
+scenario = scenario_f.read_text().strip() if scenario_f.is_file() else "vert"
+tete = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+env = os.environ
+with open(env["REEL_APPELS"], "a") as f:
+    f.write(f"{action} {app} cartes={env.get('REEL_CARTES', '')} commit={tete[:8]} "
+            f"commit_back={env.get('REEL_COMMIT_BACK', '')[:8]} cible={env.get('REEL_CIBLE', '')} "
+            f"acces={env.get('REEL_ACCES', '')}\n")
+
+if action == "attendre":
+    if scenario == "attente":
+        print(f"attendre-commit : sortie 2, motif prealable/commit : https://preprod.example ne sert pas {tete[:12]} "
+              f"au bout de 900 s (dernière lecture : /health 200, commit 0badc0de)")
+        sys.exit(2)
+    print(f"attendre-commit : sortie 0, https://preprod.example sert {tete[:12]}")
+    sys.exit(0)
+
+dossier = Path(env["J"])
+cartes = [c for c in env.get("REEL_CARTES", "").split(",") if c]
+corrige = Path(env.get("REEL_CORRIGE", "corrige-reel.txt")).exists()
+preuves = []
+for i, c in enumerate(cartes):
+    rouge = (scenario == "rouge" and i == 0 and not corrige) or (
+        scenario.startswith("rouge-carte=") and c in scenario.split("=", 1)[1].split(","))
+    preuves.append({"carte": int(c), "id": f"{app[0].upper()}{c}", "critere": f"critère de la carte {c}", "classe": "S",
+                    "verdict": "rouge" if rouge else "vert", "motif": None,
+                    "valeur": (f"Pour passer au vert : ajoute le fichier {env.get('REEL_CORRIGE', 'corrige-reel.txt')}. "
+                               f"Base : release/1.0.0.") if rouge else "conforme",
+                    "pieces": [f"pieces/c{c}/{app[0].upper()}{c}.json"]})
+verdict = "rouge" if any(p["verdict"] == "rouge" for p in preuves) else "vert"
+rapport = {"app": app, "cible": env.get("REEL_CIBLE"), "commit_attendu": tete, "commit_servi": tete, "verdict": verdict,
+           "preuves": preuves}
+dossier.mkdir(parents=True, exist_ok=True)
+(dossier / "rapport.json").write_text(json.dumps(rapport, ensure_ascii=False, indent=2))
+(dossier / "rapport.md").write_text(f"## Preuves en réel : {app}, cible {env.get('REEL_CIBLE')}\nVerdict : {verdict.upper()}.\n\n"
+                                    + "".join(f"| {p['carte']} | {p['id']} | {p['verdict']} | {p['valeur']} |\n"
+                                              for p in preuves))
+print(f"reel-{app} : sortie {1 if verdict == 'rouge' else 0}")
+sys.exit(1 if verdict == "rouge" else 0)

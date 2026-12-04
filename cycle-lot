@@ -30,7 +30,8 @@ et mergées par le relais quand elles n'apportent que le lot revu).
   cycle-lot passe <v> --vers <relecteur> --etape validation-prod --fichier <liste>   le dev : validations en prod
   cycle-lot carte-bug <v> --titre … --appli … --gravite … --description-fichier …   le relecteur : bug vu en prod
   cycle-lot carte-report <v> --titre … --appli … --gravite … --description-fichier …   point reporté au lot suivant
-  cycle-lot reglage <v> --ajouter … [--apres-deploiement] [--qui humain] | --fait N --preuve … | --classer N …
+  cycle-lot reglage <v> --ajouter … [--apres-deploiement | --observation] [--qui humain] | --fait N --preuve … |
+                    --classer N …
                                                         réglages de déploiement, avant la livraison (ou après le
                                                         déploiement)
   cycle-lot marges [--ref develop]                      durées mesurées des jobs de CI face à leurs plafonds
@@ -1154,11 +1155,16 @@ def consigne(etat, extra="", agent=None):
             regle += (f"\nPreuves en réel de {N_DEV} (services externes joués sur la préproduction) : "
                       f"{etat['preuves_reel']}. Un critère d'acceptation qui dépend d'un service externe et n'a aucune "
                       f"preuve en réel est un point bloquant.")
+            scripte = etat.get("reel_scripte")
+            if scripte and scripte.get("dossier") == etat["preuves_reel"]:
+                regle += consigne_reel_scripte(scripte)
         preuve = preuves_de_la_revue(etat) if rap else None
         if preuve and preuve.get("fichier"):
             regle += (f"\nPreuves en réel rejouées par {N_DEV} sur la tête de la reprise : {preuve['fichier']} (1res "
                       f"preuves : {etat['preuves_reel']}). Un critère d'acceptation qui dépend d'un service externe et n'a "
                       f"pas de preuve sur cette tête est un point bloquant.")
+            if preuve.get("scripte"):
+                regle += consigne_reel_scripte(preuve["scripte"])
         elif preuve:
             regle += (f"\nPreuves en réel non rejouées : {N_DEV} déclare que la reprise ne touche aucun critère joué en "
                       f"réel, motif : « {preuve['inchange']} » (preuves de référence : {etat['preuves_reel']}). Vérifie ce "
@@ -1219,8 +1225,9 @@ def consigne(etat, extra="", agent=None):
                  f"avec {GRILLE}, consigne : « cherche ce que cette correction casse, oublie ou laisse passer »), "
                  f"corrige ce qu'elle trouve et garde son rapport. Quand la CI de fin de reprise est verte : `cycle-lot "
                  f"passe {v} --vers {REV} --contre-relecture <rapport>"
-                 + (" --reel <preuves en réel rejouées sur la tête de la reprise> (ou `--reel inchange --motif \"<pourquoi "
-                    "la reprise ne touche aucun critère joué en réel>\"`)" if preuves_reel_exigees(etat) else "")
+                 + (" --reel <preuves en réel rejouées sur la tête de la reprise : dossier des rapports de run-reel.sh ou "
+                    "de run-lot.sh> (ou `--reel inchange --motif \"<pourquoi la reprise ne touche aucun critère joué en "
+                    "réel>\"`)" if preuves_reel_exigees(etat) else "")
                  + f" --message \"<ce qui a été corrigé, point par point>\"`. Un correctif d'après merge qui ne touche "
                  f"que la CI, les tests ou la documentation passe par "
                  f"la voie courte (ni preview, ni contre-relecture, hors compteur) : `passe` le reconnaît seul.")
@@ -1250,15 +1257,21 @@ def consigne(etat, extra="", agent=None):
                  f"validation-prod --fichier {dossier(v)}/validations-prod.md`."
                  + ("\nRéglages de déploiement à poser AVANT de passer la main (`passe` refuse tant qu'il en reste un) ; "
                     f"pose chacun, vérifie-le en production, puis `cycle-lot reglage {v} --fait N --preuve \"…\"` :\n"
-                    + "\n".join("  " + ligne_reglage(g) for g in reglages if not g["fait"])
-                    if any(not g["fait"] for g in reglages) else
+                    + "\n".join("  " + ligne_reglage(g) for g in reglages_bloquants(etat))
+                    if reglages_bloquants(etat) else
                     "\nAucun réglage de déploiement ouvert. Relis quand même la rubrique « À poser sur les déploiements » "
-                    "des PR du lot : un réglage oublié se déclare et se pose maintenant (`cycle-lot reglage`)."))
+                    "des PR du lot : un réglage oublié se déclare et se pose maintenant (`cycle-lot reglage`).")
+                 + ("\nObservations longues en cours (NON bloquantes : ne les attends pas pour passer la main ; prouve "
+                    f"chacune quand son relevé est fait, `cycle-lot reglage {v} --fait N --preuve \"…\"`) :\n"
+                    + "\n".join("  " + ligne_reglage(g) for g in observations_ouvertes(etat))
+                    if observations_ouvertes(etat) else ""))
     elif e == "validation-prod":
         corps = (f"\nTeste en production ({URL_PROD}), avec Playwright, chaque entrée de {etat.get('liste_validation')}."
                  f"{mot}"
                  + ("\nCommence par vérifier en production chaque réglage de déploiement déclaré fait :\n"
-                    + "\n".join(f"  {g['n']}. {g['texte']} (preuve de {N_DEV} : {g.get('preuve') or '-'})" for g in reglages)
+                    + "\n".join(f"  {g['n']}. {g['texte']} ("
+                                + ("observation en cours, non bloquante" if reglage_observation(g) and not g["fait"] else
+                                   f"preuve de {N_DEV} : {g.get('preuve') or '-'}") + ")" for g in reglages)
                     if reglages else "") +
                  f"\nPour chaque défaut : `cycle-lot carte-bug {v} --titre … --appli back|front|back/front --gravite "
                  f"critique|important|normal|faible|cosmetique --description-fichier <fichier>` (carte de la version "
@@ -1266,8 +1279,8 @@ def consigne(etat, extra="", agent=None):
     elif e == "dev":
         corps = (f"\nTu as la main sur le développement du lot.{mot}\nSi ton lanceur run-lot tourne, rien à faire. "
                  f"Sinon reprends le lot là où il s'est arrêté ; quand la CI de fin de lot est verte : `cycle-lot passe "
-                 f"{v} --vers {REV} --reel <fichier des preuves en réel | aucun> --message \"<bilan du lot, arbitrages "
-                 f"pris>\"`.")
+                 f"{v} --vers {REV} --reel <dossier des preuves scriptées (rapports back/ et front/ de run-reel.sh) | "
+                 f"fichier des preuves en réel | aucun> --message \"<bilan du lot, arbitrages pris>\"`.")
     else:
         corps = mot
     return tete_msg + corps + (("\n" + extra) if extra else "") + pied(etat, agent)
@@ -1347,19 +1360,37 @@ def reglage_apres_deploiement(g):
     return g.get("quand") == "apres-deploiement"
 
 
+def reglage_observation(g):
+    """Observation longue (relevé de 12 ou 24 h, mesure après déploiement) : listée partout, jamais bloquante. Sur un lot
+    réel, un relevé mémoire de 24 h, déclaré comme un réglage ordinaire, a retenu le passage à la validation en
+    production pendant 12 h."""
+    return bool(g.get("observation"))
+
+
 def qui_reglage(g):
     return HUMAIN if g.get("qui") == "humain" else N_DEV
 
 
 def ligne_reglage(g):
     return (f"{g['n']}. {g['texte']} (à faire par {qui_reglage(g)}, déclaré par {NOMS.get(g.get('par'), g.get('par') or '?')}"
-            + (", après le déploiement" if reglage_apres_deploiement(g) else "") + ")")
+            + (", observation longue, non bloquante" if reglage_observation(g) else
+               ", après le déploiement" if reglage_apres_deploiement(g) else "") + ")")
 
 
 def reglages_avant_livraison(etat):
     """Réglages encore à faire qui se posent avant l'ouverture des PR de livraison (tous, sauf ceux déclarés pour après
     le déploiement : workflow à lancer sur master, données à publier sur la version servie)."""
-    return [g for g in etat.get("reglages") or [] if not g["fait"] and not reglage_apres_deploiement(g)]
+    return [g for g in etat.get("reglages") or [] if not g["fait"] and not reglage_apres_deploiement(g)
+            and not reglage_observation(g)]
+
+
+def reglages_bloquants(etat):
+    """Réglages encore à faire qui retiennent le passage aux validations en production : tous, sauf les observations."""
+    return [g for g in etat.get("reglages") or [] if not g["fait"] and not reglage_observation(g)]
+
+
+def observations_ouvertes(etat):
+    return [g for g in etat.get("reglages") or [] if not g["fait"] and reglage_observation(g)]
 
 
 def cmd_debut(a):
@@ -1431,6 +1462,7 @@ def cmd_passe(a):
                             "revue (ou attends la fin de l'étape CI de run-lot).\n" + "\n".join(problemes))
             premiere = etat["etape"] == "dev" and not etat["rapports"]
             courte = est_voie_courte(etat, prs)
+            scripte, transition = None, False
             if premiere:
                 # un accès à un service externe qui arrive tard, ou un traitement jamais joué sur le vrai service avant
                 # la revue, repousse la vérification réelle de plusieurs aller-retours : on l'exige avant la 1re revue
@@ -1442,13 +1474,20 @@ def cmd_passe(a):
                                 f"dépendent (renomme-les [V<suivante>-…], remets-les en Not Ready), ou `cycle-lot arret {v} "
                                 f"--motif intervention`.")
                 reel = (a.reel or "").strip()
-                if reel.lower() != "aucun" and not (reel and Path(reel).is_file() and Path(reel).stat().st_size):
-                    raise Refus("--reel : le fichier des preuves en réel (pour chaque carte qui dépend d'un service "
-                                "externe : modèle d'IA, base de données hébergée, e-mail, captcha, source de données, stockage, la "
-                                "commande ou le parcours joué sur la préproduction et son résultat), ou `--reel aucun` si aucune "
-                                "carte du lot ne dépend d'un service externe. Un critère « non tenu faute d'accès » ne "
-                                "passe pas en revue : fais lever le blocage ou reporte la carte.")
-                etat["preuves_reel"] = "aucun" if reel.lower() == "aucun" else str(Path(reel).resolve())
+                if reel and Path(reel).is_dir():
+                    scripte = lire_reel_scripte(reel, prs, etat.get("dossier_lot"))
+                    etat["preuves_reel"] = scripte["dossier"]
+                    etat["reel_scripte"] = scripte
+                elif reel.lower() != "aucun" and not (reel and Path(reel).is_file() and Path(reel).stat().st_size):
+                    raise Refus("--reel : le dossier des preuves en réel scriptées (back/rapport.json, front/rapport.json, "
+                                "écrits par run-lot.sh ou run-reel.sh), ou le fichier des preuves en réel (pour chaque "
+                                "carte qui dépend d'un service externe : modèle d'IA, base de données hébergée, e-mail, captcha, source "
+                                "de données, stockage, la commande ou le parcours joué sur la préproduction et son résultat), ou "
+                                "`--reel aucun` si aucune carte du lot ne dépend d'un service externe. Un critère « non "
+                                "tenu faute d'accès » ne passe pas en revue : fais lever le blocage ou reporte la carte.")
+                else:
+                    etat["preuves_reel"] = "aucun" if reel.lower() == "aucun" else str(Path(reel).resolve())
+                    transition = reel.lower() != "aucun"
             elif etat["etape"] == "correction" and not courte:
                 cr = (a.contre_relecture or "").strip()
                 if not (cr and Path(cr).is_file() and Path(cr).stat().st_size):
@@ -1465,14 +1504,21 @@ def cmd_passe(a):
                             raise Refus("--reel inchange --motif \"…\" : dis pourquoi la reprise ne touche aucun critère "
                                         f"joué en réel (fichiers et cartes concernés), {N_REV} le vérifiera contre le diff")
                         preuve = {"inchange": motif}
+                    elif reel and Path(reel).is_dir():
+                        scripte = lire_reel_scripte(reel, prs, etat.get("dossier_lot"))
+                        preuve = {"fichier": scripte["dossier"]}
                     elif reel and Path(reel).is_file() and Path(reel).stat().st_size:
                         preuve = {"fichier": str(Path(reel).resolve())}
+                        transition = True
                     else:
                         raise Refus(f"--reel : les preuves en réel rejouées sur la tête de la reprise (1res preuves : "
-                                    f"{etat['preuves_reel']}), fichier non vide ; ou `--reel inchange --motif \"<pourquoi la "
-                                    f"reprise ne touche aucun critère joué en réel>\"`. Chaque retour en revue apporte ses "
-                                    f"preuves en réel.")
+                                    f"{etat['preuves_reel']}) : dossier des preuves scriptées (back/rapport.json, "
+                                    f"front/rapport.json) ou fichier non vide ; ou `--reel inchange --motif \"<pourquoi la "
+                                    f"reprise ne touche aucun critère joué en réel>\"`. Chaque "
+                                    f"retour en revue apporte ses preuves en réel.")
                     preuve.update(heure=iso(), revue=etat["aller_retours"] + 1)
+                    if scripte:
+                        preuve["scripte"] = scripte
                     etat.setdefault("preuves_reel_reprises", []).append(preuve)
             etat["prs_lot"] = prs
             ou = ou_sont(etat)
@@ -1484,6 +1530,8 @@ def cmd_passe(a):
                                  f"abouti ?) : {', '.join(map(str, encore_wip))}.")
             a_deployer = [p for p in prs if PREVIEW and p["depot"] == PREVIEW["depot"]]
             msg = (a.message or "") + (f"\n{avertissement}" if avertissement else "")
+            if scripte and scripte["non_jouees"]:
+                msg += f"\nPreuves en réel non jouées (motif) : {non_jouees_texte(scripte)}."
             if courte:
                 changer_etape(etat, "revue", agent, msg, attente={"voie_courte": True})
                 planifier_reveil(etat, REV, "revue")
@@ -1504,11 +1552,18 @@ def cmd_passe(a):
                   + "). PR : " + ", ".join(f"{p['depot']}#{p['num']}" for p in prs) + ". " + suite)
             if avertissement:
                 print(avertissement)
+            if scripte:
+                print("Preuves en réel scriptées acceptées : " + ", ".join(
+                    f"{c} {str(x.get('commit_servi') or '?')[:8]} ({x['preuves']} preuve(s))" for c, x in scripte["cotes"].items())
+                    + (f". Non jouées, listées à {N_REV} : {non_jouees_texte(scripte)}." if scripte["non_jouees"] else "."))
+            if transition:
+                print("Preuves en réel : fichier libre accepté (transition) ; les preuves scriptées se donnent par le dossier "
+                      "de leurs rapports (`--reel <dossier>`, rapports back/ et front/ de run-lot.sh ou run-reel.sh).")
         elif a.vers == REV and a.etape == "validation-prod":
             exiger(etat, agent, ("liste-validation",))
             if not a.fichier or not Path(a.fichier).is_file() or Path(a.fichier).stat().st_size == 0:
                 raise Refus("--fichier : la liste des validations visuelles (fichier non vide)")
-            ouverts = [g for g in etat.get("reglages") or [] if not g["fait"]]
+            ouverts = reglages_bloquants(etat)
             if ouverts:  # un réglage écrit seulement dans une PR s'oublie à la livraison
                 raise Refus("réglages de déploiement encore ouverts : " + "; ".join(f"{g['n']}. {g['texte']}" for g in ouverts)
                             + f". Pose chacun, vérifie-le en production, puis `cycle-lot reglage {v} --fait N --preuve "
@@ -1518,10 +1573,112 @@ def cmd_passe(a):
             planifier_reveil(etat, REV, "validation-prod")
             ecrire(etat)
             print(f"Main passée à {N_REV} pour les validations en production : le relais le réveille dans les 2 minutes.")
+            obs = observations_ouvertes(etat)
+            if obs:
+                print("Observations longues encore ouvertes (non bloquantes, à prouver quand le relevé est fait : "
+                      f"`cycle-lot reglage {v} --fait N --preuve \"…\"`) : " + "; ".join(ligne_reglage(g) for g in obs))
         else:
             raise Refus(f"passe : `--vers {REV}` (revue, après le dev ou une correction) ou `--vers {REV} --etape "
                         "validation-prod --fichier <liste>`. Les autres passages de main sont faits par verdict, "
                         "merge, ouvrir-livraison et la veille.")
+
+
+COTES_REEL = ("back", "front")
+
+
+def commit_conforme(servi, attendu):
+    """Même commit : l'un préfixe l'autre, 7 caractères au moins (même règle que les lanceurs des preuves)."""
+    servi, attendu = str(servi or "").strip().lower(), str(attendu or "").strip().lower()
+    return min(len(servi), len(attendu)) >= 7 and (servi.startswith(attendu) or attendu.startswith(servi))
+
+
+def lire_reel_scripte(dossier, prs, dossier_lot=None):
+    """Preuves en réel scriptées : <dossier>/back/rapport.json et/ou
+    <dossier>/front/rapport.json, écrits par les lanceurs des dépôts (run-lot.sh à la fin des voies, run-reel.sh sur la
+    tête de la PR). Refus : rapport illisible, verdict rouge (ou preuve rouge hors quarantaine datée), commit servi qui
+    n'est pas la tête d'une PR ouverte du dépôt. Les preuves non jouées passent, listées. Rend le résumé noté dans
+    l'état. Le refus pour un commit servi différent donne la commande exacte du rejeu (`run-reel.sh <dossier du lot>
+    --deployer`, qui redéploie la tête et rejoue tout) : l'agent ne redéploie ni ne rejoue à la main."""
+    d = Path(dossier).resolve()
+    cotes = [c for c in COTES_REEL if (d / c / "rapport.json").is_file()]
+    if not cotes:
+        raise Refus(f"--reel {d} : ni back/rapport.json ni front/rapport.json dans ce dossier (rapports des lanceurs des "
+                    f"preuves en réel : run-lot.sh à la fin des voies, run-reel.sh sur la tête des PR)")
+    resume = {"dossier": str(d), "cotes": {}, "non_jouees": [], "classe_m": []}
+    refus = []
+    autre_commit = False
+    for c in cotes:
+        f = d / c / "rapport.json"
+        try:
+            r = json.loads(f.read_text())
+            preuves = r.get("preuves") if isinstance(r, dict) else None
+            if not isinstance(preuves, list) or r.get("verdict") not in ("vert", "rouge", "non_joue"):
+                raise ValueError("forme")
+        except (OSError, ValueError):
+            raise Refus(f"--reel : rapport illisible : {f} (JSON du lanceur attendu, avec verdict vert, rouge ou non_joue "
+                        f"et la liste des preuves)")
+        preuves = [x for x in preuves if isinstance(x, dict)]
+        rouges = [x for x in preuves if x.get("verdict") == "rouge" and not x.get("quarantaine")]
+        if r["verdict"] == "rouge" or rouges:
+            refus.append(f"{c} : verdict ROUGE, {len(rouges)} preuve(s) rouge(s)"
+                         + (" : " + ", ".join(f"{x.get('id')} (carte {x.get('carte')})" for x in rouges[:12]) if rouges else ""))
+        tetes = [x["sha"] for x in prs if x["depot"] == c and x.get("sha")]
+        servi = r.get("commit_servi")
+        if not tetes:
+            refus.append(f"{c} : aucune PR {c} ouverte vers la release, ce rapport ne se rattache à aucune tête")
+        elif not any(commit_conforme(servi, t) for t in tetes):
+            autre_commit = True
+            refus.append(f"{c} : commit servi {str(servi or 'non lu')[:12]}, tête de la PR {', '.join(t[:12] for t in tetes)} : "
+                         f"preuves jouées sur une autre version")
+        resume["cotes"][c] = {"rapport_md": str(d / c / "rapport.md"), "rapport_json": str(f), "commit_servi": servi,
+                              "verdict": r["verdict"], "preuves": len(preuves)}
+        for x in preuves:
+            ligne = {"cote": c, "carte": x.get("carte"), "id": x.get("id"), "classe": x.get("classe"),
+                     "motif": x.get("motif"), "critere": x.get("critere")}
+            if x.get("verdict") == "non_joue":
+                resume["non_jouees"].append(ligne)
+            elif x.get("classe") == "M":
+                resume["classe_m"].append(ligne)
+        if r["verdict"] == "non_joue" and not any(x.get("verdict") == "non_joue" for x in preuves):
+            resume["non_jouees"].append({"cote": c, "carte": None, "id": f"{c} entier", "classe": None,
+                                         "motif": r.get("motif") or "non écrit", "critere": "rejeu"})
+    if refus:
+        texte = ("--reel : preuves en réel refusées :\n" + "\n".join("  " + x for x in refus)
+                 + "\nUne preuve rouge se corrige (le code ou la preuve) puis se rejoue.")
+        if autre_commit:
+            texte += (f"\nCommit servi différent : rejoue sur la tête de la PR, préprod redéployée comprise, avec "
+                      f"`{ICI / 'run-reel.sh'} {dossier_lot or '<dossier du lot>'} --deployer` (ni déploiement ni rejeu "
+                      f"à la main), puis donne à --reel le dossier qu'il écrit (ligne « REEL : dossier pour cycle-lot "
+                      f"passe --reel : … », <LOGS>/<PREFIX>-reel/final).")
+        raise Refus(texte)
+    return resume
+
+
+def texte_preuve(x):
+    return (f"{x['cote']} {x.get('id')}" + (f" (carte {x['carte']}" + (f", classe {x['classe']}" if x.get("classe") else "")
+                                             + ")" if x.get("carte") is not None else "")
+            + (f" : {x['motif']}" if x.get("motif") else ""))
+
+
+def non_jouees_texte(resume):
+    """« back B20 (carte 19, classe T) : situation_absente ; … », ou vide."""
+    return " ; ".join(texte_preuve(x) for x in resume.get("non_jouees") or [])
+
+
+def consigne_reel_scripte(resume):
+    """Ce que reçoit le relecteur des preuves scriptées : rapports, commits servis, non jouées et classe M, règle de lecture."""
+    rapports = " ; ".join(f"{c} : {x['rapport_md']} (commit servi {str(x.get('commit_servi') or '?')[:12]}, "
+                          f"{x['preuves']} preuve(s), verdict {x['verdict']})" for c, x in resume["cotes"].items())
+    texte = (f"\nPreuves en réel scriptées, jouées par le lanceur sur la tête des PR : {rapports}. Une preuve scriptée "
+             f"verte ne se rejoue pas à la main : tu lis son code dans le diff (dossier des preuves de chaque dépôt) ; une "
+             f"preuve qui ne prouve pas son critère est un point de revue ({GRILLE}, « Preuve qui ne prouve pas son "
+             f"critère »).")
+    if resume.get("non_jouees"):
+        texte += f"\nPreuves NON JOUÉES, à jouer ou à juger toi-même (motif) : {non_jouees_texte(resume)}."
+    if resume.get("classe_m"):
+        texte += ("\nPreuves de classe M (jugement d'un modèle ou d'un humain), à juger toi-même : "
+                  + " ; ".join(texte_preuve(x) for x in resume["classe_m"]) + ".")
+    return texte
 
 
 def preuves_reel_exigees(etat):
@@ -2113,11 +2270,17 @@ def cmd_reglage(a):
                 raise Refus("le lot est livré : un réglage manquant est une carte de bug (`cycle-lot carte-bug`)")
             n = len(reglages) + 1
             g = {"n": n, "texte": a.ajouter, "fait": False, "par": agent, "heure": iso(), "qui": a.qui,
-                 "quand": "apres-deploiement" if a.apres_deploiement else "avant-livraison"}
+                 "quand": "apres-deploiement" if a.apres_deploiement or a.observation else "avant-livraison"}
+            if a.observation:
+                g["observation"] = True  # ajout en fin d'objet : un moniteur externe lit l'état
             reglages.append(g)
-            journal(a.version, f"réglage de déploiement {n} déclaré par {agent} ({g['quand']}, par {qui_reglage(g)}) : "
-                               f"{a.ajouter}")
-            print(f"Réglage {n} noté. " + ("Il se pose après le déploiement et sera exigé avant les validations en "
+            journal(a.version, f"réglage de déploiement {n} déclaré par {agent} ("
+                               + ("observation longue" if a.observation else g["quand"])
+                               + f", par {qui_reglage(g)}) : {a.ajouter}")
+            print(f"Réglage {n} noté. " + ("Observation longue : listée partout, elle ne bloque ni l'ouverture des PR de "
+                                          "livraison, ni le passage aux validations en production, ni la fin du lot ; "
+                                          "prouve-la quand le relevé est fait" if a.observation else
+                                          "Il se pose après le déploiement et sera exigé avant les validations en "
                                           "production" if a.apres_deploiement else
                                           "Il sera exigé avant l'ouverture des PR de livraison") +
                   f" : `cycle-lot reglage {a.version} --fait {n} --preuve \"…\"` une fois posé et vérifié.")
@@ -2125,10 +2288,13 @@ def cmd_reglage(a):
             g = next((x for x in reglages if x["n"] == a.classer), None)
             if not g:
                 raise Refus(f"réglage {a.classer} inconnu")
-            g["quand"] = "apres-deploiement" if a.apres_deploiement else "avant-livraison"
+            g["quand"] = "apres-deploiement" if a.apres_deploiement or a.observation else "avant-livraison"
+            if a.observation or "observation" in g:
+                g["observation"] = bool(a.observation)
             if a.qui:
                 g["qui"] = a.qui
-            journal(a.version, f"réglage de déploiement {a.classer} classé par {agent} : {g['quand']}, par {qui_reglage(g)}")
+            journal(a.version, f"réglage de déploiement {a.classer} classé par {agent} : "
+                               + ("observation longue" if a.observation else g["quand"]) + f", par {qui_reglage(g)}")
             print(f"Réglage {a.classer} : {ligne_reglage(g)}.")
         elif a.fait:
             g = next((x for x in reglages if x["n"] == a.fait), None)
@@ -2231,10 +2397,19 @@ def cmd_fin(a):
         if not rapport.is_file() or rapport.stat().st_size == 0:
             raise Refus("--rapport : le bilan des validations en production (fichier non vide)")
         etat["rapport_prod"] = str(rapport.resolve())
+        obs = observations_ouvertes(etat)
         changer_etape(etat, "livre", agent, f"validations en production faites, {len(etat['cartes_bugs'])} carte(s) de bug")
+        if obs:
+            journal(a.version, "lot livré avec des observations longues encore ouvertes : "
+                               + "; ".join(f"{g['n']}. {g['texte']}" for g in obs))
         ecrire(etat)
     print(f"Lot {a.version} livré et validé. Poste le bilan dans le fil : validations OK, défauts et leurs cartes "
           f"({len(etat['cartes_bugs'])}).")
+    if obs:
+        print("Observations longues encore ouvertes (elles ne retiennent pas le lot) : "
+              + "; ".join(ligne_reglage(g) for g in obs)
+              + f". Dis-le dans le bilan, et prouve chacune quand son relevé est fait : `cycle-lot reglage {a.version} "
+                f"--fait N --preuve \"…\"`.")
 
 
 def cmd_programmer(a):
@@ -2283,6 +2458,7 @@ def cmd_etat(a):
                                               for i in e["interventions"]))
     if e.get("reglages"):
         print("Réglages de déploiement : " + "; ".join(f"{g['n']}. [{'fait' if g['fait'] else 'à faire'}] {g['texte']}"
+                                                        + (" (observation, non bloquante)" if reglage_observation(g) else "")
                                                         for g in e["reglages"]))
     if e.get("cartes_reportees"):
         print("Cartes reportées au lot suivant : " + " ; ".join(titre_court(c["nom"]) for c in e["cartes_reportees"]))
@@ -2936,8 +3112,9 @@ def main():
     p.add_argument("--message")
     p.add_argument("--fichier")
     p.add_argument("--dossier-lot")
-    p.add_argument("--reel", help="1er passage en revue : fichier des preuves en réel (services externes), ou « aucun » ; "
-                                  "retour en revue : preuves rejouées sur la tête de la reprise, ou « inchange » avec --motif")
+    p.add_argument("--reel", help="1er passage en revue : dossier des preuves scriptées (back/ et front/rapport.json), "
+                                  "fichier des preuves en réel (transition), ou « aucun » ; retour en revue : preuves "
+                                  "rejouées sur la tête de la reprise (dossier ou fichier), ou « inchange » avec --motif")
     p.add_argument("--motif", help="avec --reel inchange : pourquoi la reprise ne touche aucun critère joué en réel")
     p.add_argument("--contre-relecture", help="après une correction : rapport de la contre-relecture du diff de la reprise")
     p.set_defaults(f=cmd_passe)
@@ -3006,6 +3183,9 @@ def main():
     p.add_argument("--apres-deploiement", action="store_true",
                    help="ne peut se poser qu'après le déploiement en production : exigé avant les validations, pas avant "
                         "l'ouverture des PR de livraison")
+    p.add_argument("--observation", action="store_true",
+                   help="observation longue (relevé de 12 ou 24 h, mesure après déploiement) : listée partout, ne bloque "
+                        "ni ouvrir-livraison, ni passe --etape validation-prod, ni fin")
     p.add_argument("--qui", choices=("dev", "humain"), help=f"qui doit le poser ({N_DEV} par défaut, ou {HUMAIN})")
     p.set_defaults(f=cmd_reglage)
 

@@ -88,6 +88,14 @@ elif a[:2] == ["run", "view"]:
         sortie = subprocess.run(["jq", "-r", opt("--jq") or "."], input=jobs, capture_output=True, text=True).stdout.strip()
 elif a[:2] == ["run", "cancel"]:
     pass
+elif a[:2] == ["workflow", "run"]:  # déploiement des preuves de voie : l'appel est noté, rien ne tourne
+    if os.environ.get("GH_WORKFLOW_ECHEC"):
+        print("faux gh : HTTP 422 workflow refusé", file=sys.stderr)
+        sys.exit(1)
+    # préprod simulée : après le déploiement, le faux curl sert la tête de la branche sur /health (rejeu final)
+    if os.environ.get("REEL_SANTE_FICHIER"):
+        with open(os.environ["REEL_SANTE_FICHIER"], "w") as f:
+            f.write(tete(opt("--ref")))
 else:
     print("faux gh : commande inconnue " + " ".join(a), file=sys.stderr)
     sys.exit(1)

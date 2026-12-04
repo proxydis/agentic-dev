@@ -8,9 +8,15 @@
 # Liste des commandes : fin-mecanique-<app>.txt à côté de ce script (exemples fournis : un back Python, un front
 # Node), ou celle donnée en 5e argument (run-lot.sh passe <lot>/fin-mecanique-<app>.txt s'il existe). Une ligne par
 # commande, jouées dans l'ordre, dans le dépôt ; lignes vides et lignes en # ignorées, ligne sans « | » ignorée :
-#   <nom> [apres=<nom>] [sortie2=non-joue] | <commande shell>
-#   apres=<nom>        sautée si la commande <nom> est rouge ou sautée (e2e après build)
-#   sortie2=non-joue   une sortie 2 veut dire « n'a pas pu tourner », pas rouge (vérification qui dépend d'un service)
+#   <nom> [apres=<nom>[,<nom>…]] [sortie2=non-joue|attente] | <commande shell>
+#   apres=<nom>        sautée si la commande <nom> (ou l'une d'elles) est rouge, sautée ou non jouée (e2e après build)
+#   sortie2=non-joue   une sortie 2 veut dire « n'a pas pu tourner », pas rouge, et compte verte : la CI de fin de lot
+#                      jugera (vérification qui dépend d'un service)
+#   sortie2=attente    une sortie 2 veut dire « n'a pas pu tourner » et ne compte JAMAIS verte : état non joué, compté à
+#                      part, motif lu dans le journal de la commande (première ligne, sinon dernière ligne qui nomme un
+#                      motif) ; une commande `apres=` sur elle est sautée. Pour les preuves en réel (reel-<app>.txt) :
+#                      une préprod qui ne sert pas le bon commit, un accès ou un budget qui manque ne prouvent rien, ni
+#                      dans un sens ni dans l'autre ; jamais de passe de correction pour eux.
 #   long               commande longue (suite complète, e2e) : avec MECA_ALLEGE=1, elle n'est pas rejouée si elle était
 #                      verte au passage précédent, sur une tête ancêtre de la tête actuelle
 #   cible-de=<nom> [selection=<back|front-unit|front-e2e>]
@@ -66,7 +72,9 @@
 # Toutes les commandes sont jouées, même après un rouge : la passe de correction reçoit la liste entière d'un coup.
 #
 # Sortie 0 : tout est vert. 1 : au moins un rouge. 2 : rien n'a pu être joué (arguments, liste absente, disque plein).
-# Le rapport (Markdown) va sur la sortie standard ; chaque commande a son journal <dossier>/<nom>.log.
+# 3 : aucun rouge, mais au moins une commande `sortie2=attente` non jouée (ou sautée derrière elle) : ni vert ni rouge.
+# Le rapport (Markdown) va sur la sortie standard ; chaque commande a son journal <dossier>/<nom>.log. MECA_TITRE
+# remplace le titre du rapport (« Preuves en réel » pour reel-<app>.txt).
 set -uo pipefail
 APP=${1:?back ou front}
 DEPOT=${2:?dossier du dépôt}
@@ -108,7 +116,17 @@ REPRISE=${MECA_REPRISE:-}; [ "$CIBLER" = 0 ] && REPRISE=
 CIBLE_TESTS=${CIBLE_TESTS:-$HERE/cible-tests.py}
 REDUIRE=""; [ -n "$REPRISE" ] && [ "${MECA_REPRISE_COMPLETE:-}" != 1 ] && REDUIRE=1  # sélection réduite en reprise
 declare -A ETAT=() SHA=() AVANT=() AVANT_SHA=() AVANT_FORME=() AVANT_ENTIER=() FORME=() ENTIER=()
-declare -A CIBLE_CMD=() CIBLE_SEL=()
+declare -A CIBLE_CMD=() CIBLE_SEL=() MOTIF=() SAUTE_ATTENTE=()
+# Motif d'une commande `sortie2=attente` qui n'a pas pu tourner : la première ligne de son journal (contrat des lanceurs
+# de preuves), sinon la dernière ligne qui nomme un motif (un lanceur qui écrit ses lectures d'abord écrit son motif en
+# dernier), coupée à 300 caractères.
+motif_du_journal() {
+  local premiere
+  premiere=$(head -n 1 "$1" 2>/dev/null | tr -d '\r')
+  if grep -qiE 'motif|prealable/|budget' <<<"$premiere"; then echo "${premiere:0:300}"; return; fi
+  premiere=$(grep -aiE 'motif' "$1" 2>/dev/null | tail -n 1 | tr -d '\r')
+  echo "${premiere:0:300}"
+}
 # l'état d'avant est toujours lu (la tête du dernier passage complet se transmet d'un passage à l'autre), mais il ne
 # décide de rien hors passage allégé
 if [ -f "$J/etat.tsv" ]; then
@@ -126,7 +144,7 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   for o in $opts; do case $o in cible-de=*) de=${o#cible-de=} ;; selection=*) sel=${o#selection=} ;; esac; done
   [ -n "$de" ] && { CIBLE_CMD[$de]=$cmd; CIBLE_SEL[$de]=$sel; }
 done <"$LISTE"
-lignes=() rouges=() noms=() longues=() avertis=() entetes=() repris=0 cibles=0 n=0
+lignes=() rouges=() non_joues=() noms=() longues=() avertis=() entetes=() repris=0 cibles=0 n=0
 while IFS= read -r ligne || [ -n "$ligne" ]; do
   case $ligne in ''|'#'*) continue ;; esac
   tete=${ligne%%|*}; cmd=${ligne#*|}; cmd=${cmd# }
@@ -134,15 +152,27 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   read -r nom opts <<<"$tete"
   apres=""; sortie2=""; long=""; compagne=""
   for o in $opts; do
-    case $o in apres=*) apres=${o#apres=} ;; sortie2=non-joue) sortie2=1 ;; long) long=1 ;; cible-de=*) compagne=1 ;; esac
+    case $o in
+      apres=*) apres=${o#apres=} ;; sortie2=non-joue) sortie2=1 ;; sortie2=attente) sortie2=attente ;;
+      long) long=1 ;; cible-de=*) compagne=1 ;;
+    esac
   done
   [ -n "$compagne" ] && continue  # forme ciblée : jouée seulement à la place de sa commande longue
   n=$((n + 1)); noms+=("$nom"); SHA[$nom]=$TETE; FORME[$nom]=complete; ENTIER[$nom]=${AVANT_ENTIER[$nom]:-}
   # dépendance d'abord : une commande longue verte au passage précédent est « sautée », pas « reprise », si ce dont
   # elle dépend n'est plus vert (build rouge : les e2e d'avant ne valent plus)
-  if [ -n "$apres" ] && [ "${ETAT[$apres]:-ok}" != ok ]; then
+  bloque=""
+  for a in ${apres//,/ }; do [ "${ETAT[$a]:-ok}" != ok ] && { bloque=$a; break; }; done
+  if [ -n "$bloque" ]; then
     ETAT[$nom]=saute; FORME[$nom]=saute
-    lignes+=("- sautée  **$nom** : dépend de \`$apres\`, qui n'est pas vert")
+    if [ "${ETAT[$bloque]}" = non-joue ] || [ "${SAUTE_ATTENTE[$bloque]:-}" = 1 ]; then
+      # derrière une commande qui n'a pas pu tourner : ni verte ni rouge, elle non plus (une preuve n'est jamais
+      # jouée contre un autre commit que celui attendu)
+      SAUTE_ATTENTE[$nom]=1; non_joues+=("$nom")
+      lignes+=("- sautée  **$nom** : dépend de \`$bloque\`, qui n'a pas pu tourner : non jouée")
+    else
+      lignes+=("- sautée  **$nom** : dépend de \`$bloque\`, qui n'est pas vert")
+    fi
     [ -n "$long" ] && longues+=("$nom sautée")
     continue
   fi
@@ -254,6 +284,10 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
     if [ "${FORME[$nom]}" = ciblee ] && [ -z "$REPRISE" ]; then
       avertis+=("\`$nom\` est vert dans sa forme ciblée seulement : son dernier passage complet (tête ${ENTIER[$nom]:0:8}) était rouge. Elle compte verte ; la suite complète n'est revue verte que par la CI de fin de lot.")
     fi
+  elif [ "$rc" -eq 2 ] && [ "$sortie2" = attente ]; then
+    ETAT[$nom]=non-joue; non_joues+=("$nom")
+    MOTIF[$nom]=$(motif_du_journal "$log")
+    lignes+=("- NON JOUÉ **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner ; motif : ${MOTIF[$nom]:-non écrit au journal}) : \`$cmd\`, journal \`$log\`")
   elif [ "$rc" -eq 2 ] && [ -n "$sortie2" ]; then
     ETAT[$nom]=ok
     lignes+=("- non joué **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner, la CI de fin de lot jugera) : \`$cmd\`, journal \`$log\`")
@@ -272,12 +306,16 @@ rm -rf "$T"  # dossiers temporaires de ce passage
 for nom in "${noms[@]}"; do
   printf '%s\t%s\t%s\t%s\t%s\n' "$nom" "${ETAT[$nom]}" "${SHA[$nom]}" "${FORME[$nom]}" "${ENTIER[$nom]}"
 done >"$J/etat.tsv"
-echo "## Partie mécanique de la fin de lot : $APP, tête $(git rev-parse --short HEAD 2>/dev/null) ($(git rev-parse --abbrev-ref HEAD 2>/dev/null)), $(date '+%d/%m %H:%M')"
+echo "## ${MECA_TITRE:-Partie mécanique de la fin de lot} : $APP, tête $(git rev-parse --short HEAD 2>/dev/null) ($(git rev-parse --abbrev-ref HEAD 2>/dev/null)), $(date '+%d/%m %H:%M')"
 echo
 dont=""; [ "$repris" -gt 0 ] && dont=", dont $repris verte(s) au passage précédent et non rejouée(s)"
 [ "$cibles" -gt 0 ] && dont="$dont, $cibles commande(s) longue(s) en forme ciblée"
 for a in "${entetes[@]}"; do echo "$a"; echo; done
-if [ ${#rouges[@]} -eq 0 ]; then echo "Verdict : **VERT** ($n commandes$dont)."; else echo "Verdict : **ROUGE**, ${#rouges[@]} commande(s) sur $n : ${rouges[*]}."; fi
+if [ ${#rouges[@]} -gt 0 ]; then echo "Verdict : **ROUGE**, ${#rouges[@]} commande(s) sur $n : ${rouges[*]}."
+elif [ ${#non_joues[@]} -gt 0 ]; then
+  echo "Verdict : **NON JOUÉ**, ${#non_joues[@]} commande(s) sur $n n'ont pas pu tourner : ${non_joues[*]} (ni vert ni rouge)."
+  for nom in "${non_joues[@]}"; do [ -n "${MOTIF[$nom]:-}" ] && echo "Motif ($nom) : ${MOTIF[$nom]}"; done
+else echo "Verdict : **VERT** ($n commandes$dont)."; fi
 # une ligne pour le log de chaîne du lanceur : ce qui a été joué des commandes longues
 [ ${#longues[@]} -gt 0 ] && { echo; echo "Commandes longues : $(printf '%s ; ' "${longues[@]}" | sed 's/ ; $//')"; }
 [ -n "$REPRISE" ] && [ "$cibles" -gt 0 ] && { echo; echo "Reprise (tête d'avant ${REPRISE:0:8}) : commandes longues jouées dans leur forme ciblée ; la suite complète est jouée une seule fois, par la CI de fin de reprise."; }
@@ -294,4 +332,6 @@ for nom in "${rouges[@]}"; do
   tail -n 40 "$J/$nom.log" 2>/dev/null | cut -c1-300
   echo '```'
 done
-[ ${#rouges[@]} -eq 0 ]
+[ ${#rouges[@]} -eq 0 ] || exit 1
+[ ${#non_joues[@]} -eq 0 ] || exit 3
+exit 0

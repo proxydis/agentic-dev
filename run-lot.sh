@@ -4,9 +4,13 @@
 # ou le fichier désigné par RUN_LOT_CONFIG.
 #
 #   run-lot.sh <dossier-du-lot> pre    phase PRE seule (études, mesures, questions d'arbitrage), puis s'arrête
-#   run-lot.sh <dossier-du-lot> impl   voies A, B et C en parallèle, phase FIN (fusion, relecture, puis suite
+#   run-lot.sh <dossier-du-lot> impl   voies A, B et C en parallèle, preuves en réel de fin de voie si le lot les
+#                                      demande (REEL_FIN_DE_VOIE=1), phase FIN (fusion, relecture, puis suite
 #                                      complète et contrôles joués en script, sans Claude), puis CI des PR du
-#                                      lot, une fois, sur leurs têtes finales
+#                                      lot, une fois, sur leurs têtes finales, puis, CI verte et REEL_FIN_DE_VOIE=1,
+#                                      rejeu final de toutes les preuves en réel sur ces têtes (sans correction)
+#   run-lot.sh <dossier-du-lot> reel-final   ce rejeu final seul, à la demande (run-reel.sh --deployer : rejeu
+#                                      reporté faute de préprod libre, ou demandé pour une revue)
 #
 # Le dossier du lot contient lot.conf, etapes.txt, step-<nom>.md, card-<nn>.md, arbitrages.md,
 # common-back.md, common-front.md (et common-<suffixe de branche>.md s'il le faut).
@@ -18,7 +22,7 @@
 set -uo pipefail
 
 LOT=$(realpath "${1:?dossier du lot}")
-MODE=${2:?pre ou impl}
+MODE=${2:?pre, impl ou reel-final}
 HERE=$(dirname "$(realpath "$0")")
 # shellcheck source=/dev/null
 [ -f "${RUN_LOT_CONFIG:-$HERE/run-lot.conf}" ] && source "${RUN_LOT_CONFIG:-$HERE/run-lot.conf}"
@@ -122,6 +126,37 @@ CI_PAS_S=${CI_PAS_S:-60}  # intervalle de lecture des verdicts (réglage d'essai
 # rouge de ces dernières n'est jamais instable (expressions régulières étendues, sans casse, sur les noms d'étapes).
 CI_ETAPES_TESTS=${CI_ETAPES_TESTS:-'test|e2e|vitest|pytest|jest|playwright'}
 CI_ETAPES_AUTRES=${CI_ETAPES_AUTRES:-'lint|ruff|eslint|typage|mypy|tsc|garde|audit|sonar|build|bundle'}
+# Preuves en réel de fin de voie. Sur un lot réel, les premières preuves en réel du back ont tourné 11 h après la fin de
+# la voie (FIN, CI, puis déploiement), et la plupart des défauts qu'elles ont trouvés relevaient de preuves scriptables,
+# au prix de trois reprises. Avec REEL_FIN_DE_VOIE=1 dans lot.conf, quand les voies sont finies et avant la FIN : la
+# branche back du lot est déployée sur la préprod (REEL_DEPLOIEMENT_WORKFLOW, entrée REEL_DEPLOIEMENT_ENTREE), puis les
+# listes reel-back.txt et reel-front.txt sont jouées par le moteur de la partie mécanique, sans Claude ; une passe de
+# correction n'est lancée que pour un côté rouge. Défaut 0 : rien ne change pour un lot qui ne le demande pas.
+REEL_FIN_DE_VOIE=${REEL_FIN_DE_VOIE:-0}
+REEL_CIBLE=${REEL_CIBLE:-preprod}
+REEL_BACK_URL=${REEL_BACK_URL:-}
+REEL_FRONT_URL=${REEL_FRONT_URL:-}
+# le chemin seul : le fichier d'accès n'est lu que par les lanceurs des dépôts, jamais ici ni par une passe Claude
+REEL_ACCES=${REEL_ACCES:-${XDG_CONFIG_HOME:-$HOME/.config}/run-lot/reel-acces.env}
+MAX_TOURS_REEL=${MAX_TOURS_REEL:-2}
+REEL_MOTEUR=${REEL_MOTEUR:-$HERE/fin-mecanique.sh}
+REEL_DISQUE_MIO=${REEL_DISQUE_MIO:-1024}  # les preuves n'ont pas besoin du disque de la suite complète
+REEL_DELAI_S=${REEL_DELAI_S:-900}         # attente du commit servi par la préprod après un déploiement
+# Déploiement de la branche back du lot sur la préprod : workflow du dépôt back lancé par `gh workflow run <workflow>
+# --ref <branche> -f <entrée>=true`, pour les seules branches qui répondent à REEL_BRANCHES_ADMISES (jamais develop,
+# master ni une release). Commit servi lu sur <REEL_BACK_URL><REEL_SANTE> (route publique, JSON avec une clé `commit`).
+REEL_DEPLOIEMENT_WORKFLOW=${REEL_DEPLOIEMENT_WORKFLOW:-$WORKFLOW_BACK}
+REEL_DEPLOIEMENT_ENTREE=${REEL_DEPLOIEMENT_ENTREE:-preuves_de_voie}
+REEL_BRANCHES_ADMISES=${REEL_BRANCHES_ADMISES:-'^feat/[^/]+-lot$'}
+REEL_SANTE=${REEL_SANTE:-/health}
+# Dossier des preuves scriptées dans chaque dépôt (cadre de la passe de correction des preuves).
+REEL_PREUVES_DOSSIER=${REEL_PREUVES_DOSSIER:-tests/reel}
+# Rejeu final : les preuves de fin de voie ne suffisent pas pour la revue, parce que la FIN et les corrections changent
+# les têtes et qu'un second tour ne rejoue que les cartes rouges. Sans lui, l'agent redéployait et relançait
+# run-reel.sh à la main (sur un lot réel, une douzaine de rejeux lancés à la main, des preuves jouées sur une tête
+# antérieure). Après une étape CI verte des deux côtés, le lanceur redéploie lui-même la tête finale du back et rejoue
+# toutes les cartes du lot, sous <LOGS>/<PREFIX>-reel/final/.
+declare -A REEL_VERDICTS=()  # verdict de chaque côté au dernier tour joué (vert, rouge, non joué)
 
 note() { echo "$(date -Is) ${VOIE:+[voie $VOIE] }$*" | tee -a "$CHAIN"; }
 
@@ -494,7 +529,8 @@ EOF
 
 # Cadre ajouté à chaque prompt : il prime sur common-*.md pour les tests et le parallélisme.
 # <mode> = PRE | VOIE (une carte : voies A, B, C, carte ou fusion placée en FIN avant la fin de l'application) |
-#          FIN (fin d'application sans script : la passe lance la suite) | RELECTURE | CORRECTION (fin en script)
+#          FIN (fin d'application sans script : la passe lance la suite) | RELECTURE | CORRECTION (fin en script) |
+#          REEL (correction d'un côté rouge des preuves en réel de fin de voie)
 cadre() {
   local phase=$1 repo=$2 workers=$3 verif="" regles
   echo; echo "## Cadre d'exécution de cette passe (prime sur toute consigne de test ou de CI contraire plus haut)"; echo
@@ -573,6 +609,24 @@ CI : pousse, puis termine. Ne la déclenche pas, ne l'attends pas, ne relance au
 \`$PAUSE\` jusqu'à la fin du lot, puis le lanceur lance la CI des PR sur leurs têtes finales.
 EOF
       ;;
+    REEL) cat <<EOF
+Passe de correction des preuves en réel de fin de voie. Le lanceur vient de jouer en script, sans Claude, les preuves
+en réel de cette application contre la préprod (\`$REEL_CIBLE\`), sur la tête de la branche du lot : le rapport du
+moteur, le rapport des preuves (\`rapport.md\`) et le chemin des pièces sont en tête de ce prompt. Pour chaque preuve
+rouge, établis d'abord, pièces à l'appui, si le défaut est dans le code ou dans la preuve (un script qui ne prouve pas
+son critère, une référence périmée, un parcours fragile), puis corrige l'un ou l'autre à la racine, sans jamais
+affaiblir le critère de la carte ni le seuil d'une preuve. Une preuve se corrige dans \`$REEL_PREUVES_DOSSIER/\` du
+dépôt, avec la carte. Tests ciblés seulement (tests hors ligne de ce que tu touches, au plus $workers workers) ; ne joue pas les
+preuves en réel toi-même : après ta poussée, le lanceur redéploie et rejoue les seules cartes rouges (tour
+$((${REEL_TOUR:-1} + 1)) sur $MAX_TOURS_REEL ; au-delà, le lot continue vers la FIN avec ses preuves rouges, et
+\`cycle-lot passe\` les refusera). Ne lis jamais le fichier d'accès de la préprod.
+
+${verif}Termine ta conclusion par une ligne par preuve rouge : \`<critère> : code | preuve : ce qui est corrigé\`.
+
+CI : pousse, puis termine. Ne la déclenche pas, ne l'attends pas, ne relance aucun run : la PR porte l'étiquette
+\`$PAUSE\` jusqu'à la fin du lot.
+EOF
+      ;;
     *) cat <<EOF
 Tests pendant cette passe : uniquement les tests ciblés de ce que tu touches (fichiers de test des modules
 modifiés, et ceux qui les importent) plus le lint et le typage, jamais la suite complète : elle tourne une seule
@@ -621,7 +675,7 @@ etape() {
          elif meca_active && fin_appli_suit "$repo" "$nom"; then mode=VOIE; fi ;;
   esac
   local garde=
-  case $mode in VOIE|RELECTURE) [ "$GARDE_PASSE" = 1 ] && garde=1 ;; esac
+  case $mode in VOIE|RELECTURE|REEL) [ "$GARDE_PASSE" = 1 ] && garde=1 ;; esac
   common=$LOT/common-$repo.md
   [ "${nom#FIN}" != "$nom" ] && common="$LOT/common-back.md $LOT/common-front.md"
   [ -f "$LOT/common-${br##*-}.md" ] && common="$common $LOT/common-${br##*-}.md"
@@ -757,6 +811,266 @@ EOF
   etape "$nom" FIN "$repo" - "$cible" "$REL"
 }
 
+# ---------------------------------------------------------------- preuves en réel de fin de voie
+# Garde « préprod libre » : la préprod sert aussi la revue des autres lots. Un cycle à
+# l'étape deploiement-revue, revue ou validation-prod la lit ; redéployer dessous fausserait ses parcours. Le cycle du
+# lot lui-même ne compte pas : en revue, la préprod sert déjà sa branche, et le rejeu demandé pour sa revue
+# (run-reel.sh --deployer) la remet sur la tête de sa PR, celle que lit le relecteur.
+preprod_occupee() {  # écrit « <version> en <étape> » par cycle qui la lit, rien si elle est libre
+  python3 -I - "$CYCLES" "$VERSION" <<'EOF'
+import json, sys
+from pathlib import Path
+for f in sorted(Path(sys.argv[1]).glob("*/etat.json")):
+    if f.parent.name == sys.argv[2]:
+        continue
+    try:
+        e = json.loads(f.read_text())
+    except (OSError, ValueError):
+        continue
+    if isinstance(e, dict) and e.get("etape") in ("deploiement-revue", "revue", "validation-prod"):
+        print(f"{f.parent.name} en {e['etape']}")
+EOF
+}
+# Cartes des étapes du lot, triées : <phases (regex)> <1 : avec celles des branches -vB/-vC>
+cartes_du_lot() {
+  grep -vE '^[[:space:]]*(#|$)' "$ETAPES" \
+    | awk -v ph="$1" -v v="$2" '$2 ~ ph && $4 != "-" && $1 !~ /^FUSION/ && (v == 1 || $5 !~ /-v[B-Z]$/) {print $4}' \
+    | tr ',' '\n' | awk 'NF && $0 != "-" && !vu[$0]++' | sort -n | paste -sd, -
+}
+lot_a_cote() { grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk -v r="$1" '$2 ~ /^(A|B|C|FIN)$/ && $3 == r && $1 !~ /^FUSION/ {f = 1} END {exit !f}'; }
+branche_du_lot() { grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk -v r="$1" '$2 ~ /^(A|B|C|FIN)$/ && $3 == r && $1 !~ /^FUSION/ && $5 !~ /-v[B-Z]$/ {print $5; exit}'; }
+# Commit que sert le back visé, lu sur sa route de santé (publique, aucun secret) ; vide s'il est illisible.
+commit_du_back_servi() {
+  curl -fsS --max-time 15 "${REEL_BACK_URL%/}$REEL_SANTE" 2>/dev/null | python3 -I -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("commit") or "")
+except Exception:
+    pass'
+}
+# Les preuves du front sont sensibles à la charge de la machine (navigateur) : elles ne partent que quand un créneau
+# Claude est libre, sans le prendre (le créneau est relâché aussitôt : les preuves ne sont pas une passe Claude).
+attendre_creneau_libre() {
+  local n=0 i ext fd
+  while :; do
+    ext=$(jobs_lourds_externes)
+    for ((i = 1; i <= MAX_VOIES - ext; i++)); do
+      exec {fd}>"$SLOTS/creneau-$i.lock"
+      if flock -n "$fd"; then flock -u "$fd"; exec {fd}>&-; return 0; fi
+      exec {fd}>&-
+    done
+    n=$((n + 1))
+    [ "$n" -ge "${REEL_ATTENTE_CRENEAU_MIN:-360}" ] && return 1
+    [ $((n % 15)) -eq 1 ] && note "REEL : front : attente d'un créneau libre avant de jouer les preuves ($ext job(s) lourd(s) extérieur(s))"
+    sleep 60
+  done
+}
+# Déploiement de la branche back du lot sur la préprod, une fois par tête (REEL_DEPLOIEMENT_WORKFLOW, entrée
+# REEL_DEPLOIEMENT_ENTREE ; branches REEL_BRANCHES_ADMISES seulement). Rend 1 et pose REEL_MOTIF si le déploiement n'a
+# pas pu être demandé. Sauté quand la route de santé sert déjà cette tête. Au rejeu final, seule la route de santé
+# compte : entre la fin des voies et la fin de la CI, un autre déploiement (develop) a pu passer dessus.
+deployer_back() {  # <dépôt> <branche> <sha> [final]
+  local dir=$1 br=$2 sha=$3 final=${4:-} f=$LOGS/$PREFIX-reel-deploye servi
+  servi=$(commit_du_back_servi)
+  if [ ${#servi} -ge 7 ] && { [[ $sha == "$servi"* ]] || [[ $servi == "$sha"* ]]; }; then
+    echo "$sha" >"$f"
+    note "REEL : back : la préprod sert déjà ${sha:0:8} (lu sur $REEL_SANTE), pas de nouveau déploiement"
+    return 0
+  fi
+  if [ -z "$final" ] && [ "$(cat "$f" 2>/dev/null)" = "$sha" ]; then
+    note "REEL : back : tête ${sha:0:8} déjà déployée sur la préprod, pas de nouveau déploiement (une fois par tête)"
+    return 0
+  fi
+  if ! [[ $br =~ $REEL_BRANCHES_ADMISES ]]; then
+    REEL_MOTIF="prealable/deploiement : la branche $br n'est pas admise au déploiement des preuves (REEL_BRANCHES_ADMISES : $REEL_BRANCHES_ADMISES)"
+    return 1
+  fi
+  local cmd="gh workflow run $REEL_DEPLOIEMENT_WORKFLOW --ref $br -f $REEL_DEPLOIEMENT_ENTREE=true"
+  if (cd "$dir" && gh workflow run "$REEL_DEPLOIEMENT_WORKFLOW" --ref "$br" -f "$REEL_DEPLOIEMENT_ENTREE=true" >>"$CHAIN" 2>&1); then
+    echo "$sha" >"$f"
+    note "REEL : back : déploiement de $br (${sha:0:8}) sur la préprod demandé ($cmd)"
+    return 0
+  fi
+  REEL_MOTIF="prealable/deploiement : $cmd a échoué (voir le log de chaîne)"
+  return 1
+}
+# Un côté, un tour : préparation du dépôt à la tête de la branche du lot, déploiement (back), puis la liste
+# reel-<app>.txt jouée par le moteur. Journaux et rapports dans <dossier du tour>/<app>/, rapport du moteur dans
+# <dossier du tour>/<app>-moteur.md. Pose REEL_VERDICT (vert, rouge, non joué) et REEL_ROUGES (cartes rouges, ou
+# vide), écrit la ligne stable du log de chaîne. Jamais en même temps qu'une partie mécanique (verrou du lot).
+reel_cote() {  # <app> <tour> <cartes> <dossier du tour>
+  local app=$1 tour=$2 cartes=$3 R=$4 dir br j liste rapport rc=3 fd sha="" servi k r nj rouges md commit_back
+  dir=$(dossier "$app" A) || return 1
+  br=$(branche_du_lot "$app")
+  j=$R/$app; rapport=$R/$app-moteur.md
+  rm -rf "${j:?}"; mkdir -p "$j"
+  liste=$LOT/reel-$app.txt; [ -f "$liste" ] || liste=$HERE/reel-$app.txt
+  REEL_MOTIF=""; REEL_ROUGES=""
+  exec {fd}>"$LOGS/$PREFIX-meca.lock"
+  flock -n "$fd" || { note "REEL : $app : en attente de la partie mécanique en cours"; flock "$fd"; }
+  if ! git_seul "$app" preparer "$dir" "reel-$app" "$br" "$REL" >>"$CHAIN" 2>&1; then
+    REEL_MOTIF="préparation du dépôt impossible ($dir, $br)"
+  else
+    sha=$(git -C "$dir" rev-parse HEAD)
+  fi
+  if [ -z "$REEL_MOTIF" ] && [ "$app" = back ]; then
+    deployer_back "$dir" "$br" "$sha" "$([ "$tour" = final ] && echo final)" && REEL_COMMIT_BACK_SERVI=$sha
+  fi
+  commit_back=${REEL_COMMIT_BACK_SERVI:-}
+  if [ -z "$REEL_MOTIF" ] && [ "$app" = front ] && [ -z "$commit_back" ]; then
+    commit_back=$(commit_du_back_servi)
+    if [ -n "$commit_back" ]; then
+      local quoi="le lot n'a pas d'étape back : pas de déploiement"
+      lot_a_cote back && quoi="le back du lot n'a pas été déployé"
+      note "REEL : front : $quoi, le front se joue contre le back déjà servi, commit attendu ${commit_back:0:8} (lu sur $REEL_SANTE de $REEL_BACK_URL)"
+    else
+      REEL_MOTIF="prealable/commit : commit du back servi inconnu ($REEL_SANTE de $REEL_BACK_URL illisible)"
+    fi
+  fi
+  if [ -z "$REEL_MOTIF" ] && [ "$app" = front ] && ! attendre_creneau_libre; then
+    REEL_MOTIF="charge : aucun créneau libre depuis ${REEL_ATTENTE_CRENEAU_MIN:-360} min, preuves du front non jouées"
+  fi
+  if [ -z "$REEL_MOTIF" ]; then
+    note "REEL : $app : tour $tour, cartes $cartes, liste $liste, commit ${sha:0:8}${commit_back:+, back attendu ${commit_back:0:8}} (rapport $rapport)"
+    # dossier temporaire propre au lot et au tour : le moteur le nomme d'après $J (« back », « front »), commun à tous
+    local mt="${MECA_TMP:-${XDG_CACHE_HOME:-$HOME/.cache}/run-lot/meca}/$PREFIX-reel-$tour"
+    MECA_TITRE="Preuves en réel" MECA_DISQUE_MIO=$REEL_DISQUE_MIO MECA_CIBLE=0 MECA_ALLEGE= MECA_REPRISE= \
+      MECA_TMP="$mt" WORKERS=2 VERIF=$VERIF_FIN \
+      REEL_CIBLE=$REEL_CIBLE REEL_BACK_URL=$REEL_BACK_URL REEL_FRONT_URL=$REEL_FRONT_URL REEL_ACCES=$REEL_ACCES \
+      REEL_COMMIT_BACK=$commit_back REEL_CARTES=$cartes REEL_DELAI_S=$REEL_DELAI_S \
+      "$REEL_MOTEUR" "$app" "$dir" "origin/$REL" "$j" "$liste" >"$rapport" 2>>"$CHAIN" {fd}>&-; rc=$?
+    rmdir "$mt" 2>/dev/null
+    case $rc in
+      0|1|3) [ "$rc" -eq 3 ] && REEL_MOTIF=$(sed -n 's/^Motif ([^)]*) : //p' "$rapport" | head -n 1) ;;
+      *) REEL_MOTIF="le moteur n'a rien pu jouer (sortie $rc, voir le log de chaîne)" ;;
+    esac
+  else
+    printf '## Preuves en réel : %s, non jouées\n\nMotif : %s\n' "$app" "$REEL_MOTIF" >"$rapport"
+  fi
+  exec {fd}>&-
+  IFS=$'\t' read -r servi k r nj rouges md < <(python3 -I "$HERE/reel-bilan.py" "$j" "$sha")
+  [ "$md" = - ] && md=$rapport
+  case $rc in
+    0) REEL_VERDICT=vert ;;
+    1) REEL_VERDICT=rouge; [ "$rouges" = - ] || REEL_ROUGES=$rouges ;;
+    *) REEL_VERDICT="non joué" ;;
+  esac
+  # ligne stable, une par côté et par tour (lue par l'agent et les moniteurs : ne pas en changer la forme)
+  note "REEL : $app : $REEL_VERDICT, tour $tour, commit $servi, $k preuves, $r rouges, $nj non jouées, rapport $md"
+  [ "$REEL_VERDICT" = "non joué" ] && note "REEL : $app : motif du non joué : ${REEL_MOTIF:-non écrit au journal (voir $rapport)}"
+  return 0
+}
+# Passe de correction d'un côté rouge, comme la passe de correction de la FIN : rapport du moteur, rapport des
+# preuves, pièces et cartes rouges en tête du prompt. Rend le code de retour de l'étape (2 : ni créneau ni mémoire).
+reel_correction() {  # <app> <tour> <dossier du tour> <cartes rouges>
+  local app=$1 tour=$2 R=$3 rouges=$4 br prompt c
+  br=$(branche_du_lot "$app")
+  prompt=$LOGS/$PREFIX-REEL-$app-c$tour.rapport.md
+  { echo "# Preuves en réel de fin de voie : $app ROUGE au tour $tour"; echo
+    cat "$R/$app-moteur.md"; echo
+    if [ -f "$R/$app/rapport.md" ]; then
+      echo "## Rapport des preuves (\`$R/$app/rapport.md\`)"; echo; cat "$R/$app/rapport.md"; echo
+    fi
+    echo "Pièces : \`$R/$app/pieces/\` ; rapport pour l'outillage : \`$R/$app/rapport.json\` ; journaux des commandes : \`$R/$app/\`."
+    for c in ${rouges//,/ }; do [ -f "$LOT/card-$c.md" ] && { echo; cat "$LOT/card-$c.md"; }; done
+  } >"$prompt"
+  FIN_MODE=REEL FIN_RAPPORT=$prompt REEL_TOUR=$tour etape "REEL-$app-c$tour" FIN "$app" - "$br" "$REL" opt
+}
+# Preuves en réel de fin de voie : back puis front, au plus MAX_TOURS_REEL tours ; un rouge donne une passe de
+# correction par côté rouge, puis un nouveau déploiement et le rejeu des seules cartes rouges. Un non joué ne donne
+# jamais de passe. Le lot continue toujours : des preuves encore rouges referont refuser `cycle-lot passe`.
+# Moment `final` (après la CI verte) : un seul tour, toutes les cartes, aucune passe de correction ; rend 1 sur un rouge.
+preuves_de_voie() {  # <moment : voies | apres-fin | final>
+  local moment=$1 cartes exclues apps=() app tour R r cotes_rouges tours=$MAX_TOURS_REEL libelle
+  local -A cartes_cote=()
+  REEL_VERDICTS=()
+  if [ "$moment" = voies ]; then
+    # le code des branches -vB/-vC n'est sur la branche du lot qu'après la FUSION, et les cartes de FIN pas encore
+    # écrites : leurs preuves seraient rouges à tort
+    cartes=$(cartes_du_lot '^[ABC]$' 0)
+    exclues=$(comm -13 <(tr ',' '\n' <<<"$cartes" | sort) <(cartes_du_lot '^(A|B|C|FIN)$' 1 | tr ',' '\n' | sort) | sort -n | paste -sd, -)
+    [ -n "$exclues" ] && note "REEL : cartes $exclues (branches -vB/-vC pas encore fusionnées, ou étapes de FIN) : pas jouées à la fin des voies, mais au rejeu final"
+  else
+    cartes=$(cartes_du_lot '^(A|B|C|FIN)$' 1)
+  fi
+  [ "$moment" = final ] && tours=1
+  [ -n "$cartes" ] || { note "REEL : aucune carte dans les étapes du lot : pas de preuves de fin de voie"; return 0; }
+  for app in back front; do lot_a_cote "$app" && { apps+=("$app"); cartes_cote[$app]=$cartes; }; done
+  local manque=""
+  [ -z "$REEL_BACK_URL" ] && manque=REEL_BACK_URL
+  [[ " ${apps[*]} " == *" front "* ]] && [ -z "$REEL_FRONT_URL" ] && manque="${manque:+$manque, }REEL_FRONT_URL"
+  [ -n "$manque" ] && { note "REEL : réglage manquant dans lot.conf ($manque) : preuves de fin de voie non jouées"; return 0; }
+  REEL_COMMIT_BACK_SERVI=""
+  note "##### REEL : preuves en réel de fin de voie ($moment), cible $REEL_CIBLE, côtés ${apps[*]}, cartes $cartes"
+  for ((tour = 1; tour <= tours; tour++)); do
+    libelle=$tour
+    case $moment in
+      voies) R=$LOGS/$PREFIX-reel/$tour ;;
+      apres-fin) R=$LOGS/$PREFIX-reel/apres-fin-$tour ;;
+      final) R=$LOGS/$PREFIX-reel/final; libelle=final ;;
+    esac
+    mkdir -p "$R"
+    cotes_rouges=()
+    for app in "${apps[@]}"; do
+      reel_cote "$app" "$libelle" "${cartes_cote[$app]}" "$R"
+      REEL_VERDICTS[$app]=$REEL_VERDICT
+      if [ "$REEL_VERDICT" = rouge ]; then
+        cotes_rouges+=("$app")
+        [ -n "$REEL_ROUGES" ] && cartes_cote[$app]=$REEL_ROUGES  # rejeu des seules cartes rouges
+      fi
+    done
+    [ ${#cotes_rouges[@]} -eq 0 ] && return 0
+    # rouge au rejeu final : écrit tel quel, la main revient à l'agent par le hook de fin de job, comme un rouge de CI
+    [ "$moment" = final ] && return 1
+    if [ "$tour" -ge "$MAX_TOURS_REEL" ]; then
+      note "REEL : preuves encore rouges après $tour tour(s) ($(for app in "${cotes_rouges[@]}"; do printf '%s : cartes %s ; ' "$app" "${cartes_cote[$app]}"; done | sed 's/ ; $//')) : le lot continue vers la FIN, elles referont refuser cycle-lot passe"
+      return 1
+    fi
+    for app in "${cotes_rouges[@]}"; do
+      reel_correction "$app" "$tour" "$R" "${cartes_cote[$app]}"; r=$?
+      if [ "$r" -ne 0 ]; then
+        note "REEL : $app : passe de correction en échec (rc=$r) : preuves rouges laissées en l'état, le lot continue"
+        return 1
+      fi
+    done
+    apps=("${cotes_rouges[@]}")
+  done
+}
+# Rejeu final : garde « préprod libre », déploiement de la tête finale du back (sauté si la route de santé la sert déjà), rejeu
+# de toutes les cartes du lot (branches -vB/-vC fusionnées et étapes de FIN comprises), back puis front, sans passe de
+# correction. Les lignes `REEL :` de conclusion sont stables et gardées dans REEL_FINAL_LIGNES : elles sont écrites
+# les dernières du log de chaîne (reel_final_conclure), après la ligne de fin du lot, pour que l'agent les trouve en
+# dernier et recopie la toute dernière. Rend 0 : aucun rouge, dossier pour `cycle-lot passe --reel` écrit ; 1 : rouge ;
+# 3 : reporté (préprod occupée) ou aucun rapport de preuves.
+REEL_FINAL_LIGNES=()
+reel_final() {  # pose aussi REEL_FINAL_RESUME (« back vert, front non joué », « reporté »…) pour la ligne de fin du lot
+  local occupee R app rouges=() cmd="$HERE/run-reel.sh $LOT --deployer"
+  REEL_FINAL_RESUME="reporté"; REEL_FINAL_LIGNES=()
+  occupee=$(preprod_occupee | sed 's/^\(.*\) en \(.*\)$/le cycle \1, étape \2/' | paste -sd';' - | sed 's/;/ ; /g')
+  if [ -n "$occupee" ]; then
+    REEL_FINAL_LIGNES=("REEL : final reporté (préprod occupée par $occupee)"
+                       "REEL : commande à lancer quand la préprod sera libre : $cmd")
+    return 3
+  fi
+  R=$LOGS/$PREFIX-reel/final
+  # un rejeu final précédent (relance, --deployer) ne laisse rien : rapports d'une autre tête, budget déjà entamé
+  rm -rf "${R:?}"
+  preuves_de_voie final
+  REEL_FINAL_RESUME=$(for app in back front; do [ -n "${REEL_VERDICTS[$app]:-}" ] && printf '%s %s, ' "$app" "${REEL_VERDICTS[$app]}"; done | sed 's/, $//')
+  REEL_FINAL_RESUME=${REEL_FINAL_RESUME:-rien de joué}
+  for app in back front; do [ "${REEL_VERDICTS[$app]:-}" = rouge ] && rouges+=("$app"); done
+  if [ ${#rouges[@]} -gt 0 ]; then
+    REEL_FINAL_LIGNES=("REEL : final rouge (${rouges[*]}) : aucune passe de correction à ce stade, la main revient à l'agent (rapports sous $R ; après correction : $cmd)")
+    return 1
+  fi
+  if compgen -G "$R/*/rapport.json" >/dev/null; then
+    REEL_FINAL_LIGNES=("REEL : dossier pour cycle-lot passe --reel : $R")
+    return 0
+  fi
+  REEL_FINAL_LIGNES=("REEL : final sans rapport de preuves (côtés non joués ou rien à jouer) : rien à donner à cycle-lot passe --reel ; à rejouer : $cmd")
+  return 3
+}
+reel_final_conclure() { local l; for l in "${REEL_FINAL_LIGNES[@]}"; do note "$l"; done; }
+
 prochaine() {  # <phase> [<repo> : la file de ce dépôt seulement]
   local ph=$1 rp=${2:-}
   grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | while read -r nom phase repo reste; do
@@ -838,6 +1152,16 @@ case $MODE in
     VOIE=
     note "##### voies terminées : A rc=$ra, B rc=$rb${avec_c:+, C rc=$rvc}"
     if [ "$ra" -eq 2 ] || [ "$rb" -eq 2 ] || [ "$rvc" -eq 2 ]; then note "##### lot arrêté avant FIN (créneau ou mémoire)"; ci_reprise; exit 1; fi
+    # preuves en réel de fin de voie (REEL_FIN_DE_VOIE=1) : sur la préprod libre, sinon après la FIN, sans bloquer le lot
+    reel_apres_fin=""
+    if [ "$REEL_FIN_DE_VOIE" = 1 ]; then
+      occupee=$(preprod_occupee | paste -sd, - | sed 's/,/, /g')
+      if [ -n "$occupee" ]; then
+        note "REEL : préprod occupée ($occupee) : preuves de fin de voie reportées après la FIN"; reel_apres_fin=1
+      else
+        preuves_de_voie voies
+      fi
+    fi
     fin_repos=$(grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk '$2 == "FIN" {print $3}' | sort -u | tr '\n' ' ')
     if [ "$FIN_PARALLELE" = 1 ] && [ "$(wc -w <<<"$fin_repos")" -ge 2 ]; then
       note "##### phase FIN en $(wc -w <<<"$fin_repos") files parallèles : $fin_repos(parties mécaniques une à la fois)"
@@ -852,14 +1176,39 @@ case $MODE in
       phase FIN; rf=$?
     fi
     VOIE=
+    if [ -n "$reel_apres_fin" ]; then
+      occupee=$(preprod_occupee | paste -sd, - | sed 's/,/, /g')
+      if [ -n "$occupee" ]; then
+        note "REEL : préprod toujours occupée après la FIN ($occupee) : preuves de fin de voie non jouées (le rejeu final, après la CI, les joue si la préprod est libre)"
+      else
+        preuves_de_voie apres-fin
+      fi
+    fi
     balayer_cartes
+    ci_jouee=""
     if [ "$ra" -eq 0 ] && [ "$rb" -eq 0 ] && [ "$rvc" -eq 0 ] && [ "$rf" -eq 0 ]; then
-      ci_fin; rc=$?
+      ci_fin; rc=$?; ci_jouee=1
     else
       ci_reprise; rc=1
     fi
-    note "##### $PREFIX terminé : A rc=$ra, B rc=$rb${avec_c:+, C rc=$rvc}, FIN rc=$rf, CI rc=$rc"
-    [ "$ra" -eq 0 ] && [ "$rb" -eq 0 ] && [ "$rvc" -eq 0 ] && [ "$rf" -eq 0 ] && [ "$rc" -eq 0 ]
+    # rejeu final des preuves en réel, sur les têtes que la CI vient de juger, seulement si elle est verte des deux côtés
+    rreel=0 final=""
+    if [ "$REEL_FIN_DE_VOIE" = 1 ]; then
+      if [ -n "$ci_jouee" ] && [ "$rc" -eq 0 ]; then
+        reel_final; rreel=$?
+        final=$REEL_FINAL_RESUME
+      else
+        final="pas joué (CI)"
+        REEL_FINAL_LIGNES=("REEL : pas de rejeu final : CI de fin de lot pas verte$([ -z "$ci_jouee" ] && echo " (pas lancée, lot en échec avant)") ; une fois la CI verte : $HERE/run-reel.sh $LOT --deployer")
+      fi
+    fi
+    note "##### $PREFIX terminé : A rc=$ra, B rc=$rb${avec_c:+, C rc=$rvc}, FIN rc=$rf, CI rc=$rc${final:+, REEL final : $final}"
+    reel_final_conclure
+    [ "$ra" -eq 0 ] && [ "$rb" -eq 0 ] && [ "$rvc" -eq 0 ] && [ "$rf" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$rreel" -ne 1 ]
+    ;;
+  reel-final)
+    # à la demande (run-reel.sh --deployer) : même enchaînement qu'en fin d'impl, ni CI ni passe Claude
+    reel_final; r=$?; reel_final_conclure; exit $r
     ;;
   *) echo "mode inconnu : $MODE" >&2; exit 64 ;;
 esac
