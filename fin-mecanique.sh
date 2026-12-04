@@ -13,14 +13,41 @@
 #   sortie2=non-joue   une sortie 2 veut dire « n'a pas pu tourner », pas rouge (vérification qui dépend d'un service)
 #   long               commande longue (suite complète, e2e) : avec MECA_ALLEGE=1, elle n'est pas rejouée si elle était
 #                      verte au passage précédent, sur une tête ancêtre de la tête actuelle
+#   cible-de=<nom> [selection=<back|front-unit|front-e2e>]
+#                      forme ciblée de la commande longue <nom>, sur la ligne qui suit (ou n'importe où dans la
+#                      liste) : jamais jouée pour elle-même, seulement à la place de <nom>, sur la liste de tests du
+#                      fichier $CIBLE (un test ou un fichier par ligne) calculée par cible-tests.py. `selection` vaut
+#                      l'application par défaut (back) ; pour le front, la donner (front-unit, front-e2e).
 # Passage allégé (MECA_ALLEGE=1, posé par run-lot.sh après une passe de correction) : tout est rejoué sauf les
 # commandes `long` déjà vertes, que la CI de fin de lot rejoue de toute façon. L'état de chaque passage est écrit dans
-# <dossier des journaux>/etat.tsv (nom, état, tête).
+# <dossier des journaux>/etat.tsv (nom, état, tête, puis forme jouée et tête du dernier passage complet ; les colonnes
+# s'ajoutent en fin de ligne, les trois premières ne bougent pas).
+#
+# Forme ciblée d'une commande longue. Motif : sur un lot réel, une reprise d'un seul défaut a rejoué trois fois la suite
+# complète du back (plus de 65 min chacune) alors que 2 tests rouges étaient connus dès le premier passage, car le
+# passage allégé ne sautait une commande longue que si elle était verte ; une autre reprise (un seul fichier de test
+# modifié) a joué plus d'une heure de suite complète locale que la CI a rejouée ensuite. Une commande longue qui a une
+# ligne `cible-de=` est jouée dans sa forme ciblée :
+#   - en reprise (MECA_REPRISE=<sha de la tête d'avant la reprise>, posé par run-lot.sh à chaque passage) : sur les
+#     tests touchés par `git diff <sha>..HEAD` ; la suite complète n'est jouée qu'une fois, par la CI de fin de reprise ;
+#   - après une correction (MECA_ALLEGE=1), en reprise ou non, si elle était ROUGE au passage précédent sur une tête
+#     ancêtre : sur ses tests rouges (lus dans son journal) et les tests touchés depuis la tête de ce passage. Hors
+#     reprise, il faut qu'elle ait été jouée en entier au moins une fois sur le lot (5e colonne d'etat.tsv), sinon elle
+#     est rejouée en entier ; verte en forme ciblée après un passage complet rouge, elle compte verte et le rapport le
+#     dit : la suite complète verte n'est vue que par la CI de fin de lot ;
+#   - sélection vide : rien n'est lancé, état vert, ligne « rien à jouer » ;
+#   - sélection trop large (plus de MECA_CIBLE_MAX fichiers de test, défaut 400), fichier de configuration des tests
+#     modifié, ou sélection impossible (cible-tests.py sort en 3 ou 2) : repli sur la commande complète, dit au rapport.
+# Le premier passage d'un lot qui n'est pas une reprise ne change pas : commandes complètes. MECA_CIBLE=0 : retour au
+# comportement d'avant (aucune forme ciblée, MECA_REPRISE ignoré).
 # Variables offertes aux commandes : $W (workers), $J (dossier des journaux), $T (dossier temporaire du passage, hors
-# de /tmp et hors de tout dépôt git, effacé à la fin), $BASE, $E2E_PORT, $VERIF (VERIF_FIN de run-lot.sh).
+# de /tmp et hors de tout dépôt git, effacé à la fin), $BASE, $E2E_PORT, $VERIF (VERIF_FIN de run-lot.sh) ; pour une
+# forme ciblée, $CIBLE (fichier de la liste des tests, gardé dans $J) et $DEPUIS (sha à partir duquel les tests touchés
+# sont comptés : `vitest run --changed "$DEPUIS"`).
 #
 # Réglages (environnement) : WORKERS (4), E2E_PORT (3123), MECA_DELAI_S (délai par commande, 5400 s), MECA_TMP (racine
-# des dossiers temporaires, ~/.cache/run-lot/meca), MECA_DISQUE_MIO (disque libre exigé sous MECA_TMP, 8192 Mio).
+# des dossiers temporaires, ~/.cache/run-lot/meca), MECA_DISQUE_MIO (disque libre exigé sous MECA_TMP, 8192 Mio),
+# MECA_CIBLE (1), MECA_CIBLE_MAX (400), CIBLE_TESTS (cible-tests.py à côté de ce script).
 # Toutes les commandes sont jouées, même après un rouge : la passe de correction reçoit la liste entière d'un coup.
 #
 # Sortie 0 : tout est vert. 1 : au moins un rouge. 2 : rien n'a pu être joué (arguments, liste absente, disque plein).
@@ -61,60 +88,136 @@ fi
 export W J T BASE E2E_PORT VERIF
 
 TETE=$(git rev-parse HEAD 2>/dev/null)
-declare -A ETAT=() SHA=() AVANT=() AVANT_SHA=()
-if [ "${MECA_ALLEGE:-}" = 1 ] && [ -f "$J/etat.tsv" ]; then
-  while IFS=$'\t' read -r a b c; do [ -n "$a" ] && { AVANT[$a]=$b; AVANT_SHA[$a]=$c; }; done <"$J/etat.tsv"
+CIBLER=${MECA_CIBLE:-1}  # 0 : comportement d'avant (aucune forme ciblée)
+REPRISE=${MECA_REPRISE:-}; [ "$CIBLER" = 0 ] && REPRISE=
+CIBLE_TESTS=${CIBLE_TESTS:-$HERE/cible-tests.py}
+declare -A ETAT=() SHA=() AVANT=() AVANT_SHA=() AVANT_FORME=() AVANT_ENTIER=() FORME=() ENTIER=()
+declare -A CIBLE_CMD=() CIBLE_SEL=()
+# l'état d'avant est toujours lu (la tête du dernier passage complet se transmet d'un passage à l'autre), mais il ne
+# décide de rien hors passage allégé
+if [ -f "$J/etat.tsv" ]; then
+  while IFS=$'\t' read -r a b c d e _; do
+    [ -n "$a" ] && { AVANT[$a]=$b; AVANT_SHA[$a]=$c; AVANT_FORME[$a]=$d; AVANT_ENTIER[$a]=$e; }
+  done <"$J/etat.tsv"
 fi
-lignes=() rouges=() noms=() repris=0 n=0
+# lignes compagnes (forme ciblée) d'abord : elles peuvent suivre ou précéder la commande longue qu'elles remplacent
+while IFS= read -r ligne || [ -n "$ligne" ]; do
+  case $ligne in ''|'#'*) continue ;; esac
+  tete=${ligne%%|*}; cmd=${ligne#*|}; cmd=${cmd# }
+  [ "$tete" = "$ligne" ] && continue
+  read -r nom opts <<<"$tete"
+  de=""; sel=$APP
+  for o in $opts; do case $o in cible-de=*) de=${o#cible-de=} ;; selection=*) sel=${o#selection=} ;; esac; done
+  [ -n "$de" ] && { CIBLE_CMD[$de]=$cmd; CIBLE_SEL[$de]=$sel; }
+done <"$LISTE"
+lignes=() rouges=() noms=() longues=() avertis=() repris=0 cibles=0 n=0
 while IFS= read -r ligne || [ -n "$ligne" ]; do
   case $ligne in ''|'#'*) continue ;; esac
   tete=${ligne%%|*}; cmd=${ligne#*|}; cmd=${cmd# }
   [ "$tete" = "$ligne" ] && continue  # pas de « | » : ligne ignorée
   read -r nom opts <<<"$tete"
-  apres=""; sortie2=""; long=""
+  apres=""; sortie2=""; long=""; compagne=""
   for o in $opts; do
-    case $o in apres=*) apres=${o#apres=} ;; sortie2=non-joue) sortie2=1 ;; long) long=1 ;; esac
+    case $o in apres=*) apres=${o#apres=} ;; sortie2=non-joue) sortie2=1 ;; long) long=1 ;; cible-de=*) compagne=1 ;; esac
   done
-  n=$((n + 1)); noms+=("$nom"); SHA[$nom]=$TETE
+  [ -n "$compagne" ] && continue  # forme ciblée : jouée seulement à la place de sa commande longue
+  n=$((n + 1)); noms+=("$nom"); SHA[$nom]=$TETE; FORME[$nom]=complete; ENTIER[$nom]=${AVANT_ENTIER[$nom]:-}
   # dépendance d'abord : une commande longue verte au passage précédent est « sautée », pas « reprise », si ce dont
   # elle dépend n'est plus vert (build rouge : les e2e d'avant ne valent plus)
   if [ -n "$apres" ] && [ "${ETAT[$apres]:-ok}" != ok ]; then
-    ETAT[$nom]=saute
+    ETAT[$nom]=saute; FORME[$nom]=saute
     lignes+=("- sautée  **$nom** : dépend de \`$apres\`, qui n'est pas vert")
+    [ -n "$long" ] && longues+=("$nom sautée")
     continue
   fi
   if [ -n "$long" ] && [ "${MECA_ALLEGE:-}" = 1 ] && [ "${AVANT[$nom]:-}" = ok ] && [ -n "${AVANT_SHA[$nom]:-}" ] \
      && git merge-base --is-ancestor "${AVANT_SHA[$nom]}" HEAD 2>/dev/null; then
-    ETAT[$nom]=ok; SHA[$nom]=${AVANT_SHA[$nom]}; repris=$((repris + 1))
+    ETAT[$nom]=ok; SHA[$nom]=${AVANT_SHA[$nom]}; FORME[$nom]=${AVANT_FORME[$nom]:-complete}; repris=$((repris + 1))
     lignes+=("- repris  **$nom** : vert au passage précédent (tête ${AVANT_SHA[$nom]:0:8}), pas rejoué : la correction ne visait que du rouge, la CI de fin de lot le rejoue")
+    longues+=("$nom non rejouée (verte au passage précédent)")
+    [ "${FORME[$nom]}" = ciblee ] && [ -z "$REPRISE" ] \
+      && avertis+=("\`$nom\` n'a été vue verte que dans sa forme ciblée (passage précédent) ; son dernier passage complet (tête ${ENTIER[$nom]:0:8}) était rouge. La suite complète n'est revue verte que par la CI de fin de lot.")
     continue
   fi
   log=$J/$nom.log
+  # Forme ciblée ? (voir l'en-tête) depuis = sha à partir duquel compter les tests touchés ; rouges = journal du
+  # passage précédent, lu avant d'être écrasé par celui-ci
+  depuis="" journal_rouges="" forme_txt="" cible=""
+  if [ -n "$long" ] && [ "$CIBLER" != 0 ] && [ -n "${CIBLE_CMD[$nom]:-}" ]; then
+    rouge_avant=""; [ "${MECA_ALLEGE:-}" = 1 ] && [ "${AVANT[$nom]:-}" = rouge ] && rouge_avant=1
+    if [ -n "$rouge_avant" ] && [ -n "${AVANT_SHA[$nom]:-}" ] && git merge-base --is-ancestor "${AVANT_SHA[$nom]}" HEAD 2>/dev/null \
+       && { [ -n "$REPRISE" ] || [ -n "${AVANT_ENTIER[$nom]:-}" ]; }; then
+      depuis=${AVANT_SHA[$nom]}; journal_rouges=$log
+    elif [ -n "$REPRISE" ]; then
+      depuis=$REPRISE; [ -n "$rouge_avant" ] && journal_rouges=$log
+    fi
+  fi
+  if [ -n "$depuis" ]; then
+    cible=$J/$nom-cible.txt
+    python3 -I "$CIBLE_TESTS" "${CIBLE_SEL[$nom]}" "$DEPOT" "$depuis" ${journal_rouges:+--rouges "$journal_rouges"} \
+      >"$cible" 2>"$T/cible.err" </dev/null
+    rc_cible=$?
+    bilan=$(grep -v '^cible-tests : rouge .* ignoré' "$T/cible.err" | tail -n 1 | sed 's/^cible-tests : //')
+    quoi="tests touchés depuis ${depuis:0:8}${journal_rouges:+ et tests rouges du passage précédent}"
+    if [ "$rc_cible" -eq 0 ] && [ ! -s "$cible" ] && [ "${CIBLE_SEL[$nom]}" != front-unit ]; then
+      # front-unit : la liste ne porte que les rouges, vitest --changed choisit le reste ; jamais « rien à jouer »
+      ETAT[$nom]=ok; FORME[$nom]=rien; cibles=$((cibles + 1))
+      lignes+=("- rien à jouer **$nom** : aucun des $quoi (forme ciblée, rien n'est lancé ; la CI joue la suite complète)")
+      longues+=("$nom ciblée : rien à jouer")
+      continue
+    elif [ "$rc_cible" -eq 0 ]; then
+      FORME[$nom]=ciblee; cibles=$((cibles + 1))
+      nf=$(sed -n 's/^\([0-9]*\) fichier(s) de test, \([0-9]*\) test(s) rouge(s)$/\1/p' <<<"$bilan")
+      nr=$(sed -n 's/^\([0-9]*\) fichier(s) de test, \([0-9]*\) test(s) rouge(s)$/\2/p' <<<"$bilan")
+      forme_txt="ciblée : ${nf:-?} fichier(s), ${nr:-?} test(s) rouge(s), $quoi ; liste \`$cible\`"
+      longues+=("$nom ciblée : ${nf:-?} fichiers, ${nr:-?} tests rouges")
+      cmd=${CIBLE_CMD[$nom]}
+    else
+      forme_txt="complète : repli, ${bilan:-cible-tests.py sorti en $rc_cible}"
+      longues+=("$nom complète (repli : ${bilan:-sortie $rc_cible})")
+      rm -f "$cible"; cible=""
+    fi
+  elif [ -n "$long" ]; then
+    longues+=("$nom complète")
+  fi
   t0=$SECONDS
-  timeout --kill-after=30 "$DELAI" bash -c "$cmd" >"$log" 2>&1 </dev/null
+  CIBLE=$cible DEPUIS=$depuis timeout --kill-after=30 "$DELAI" bash -c "$cmd" >"$log" 2>&1 </dev/null
   rc=$?
   d=$((SECONDS - t0))
+  [ "${FORME[$nom]}" = complete ] && ENTIER[$nom]=$TETE
   if [ "$rc" -eq 0 ]; then
     ETAT[$nom]=ok
-    lignes+=("- ok      **$nom** (${d} s) : \`$cmd\`")
+    lignes+=("- ok      **$nom** (${d} s${forme_txt:+, $forme_txt}) : \`$cmd\`")
+    if [ "${FORME[$nom]}" = ciblee ] && [ -z "$REPRISE" ]; then
+      avertis+=("\`$nom\` est vert dans sa forme ciblée seulement : son dernier passage complet (tête ${ENTIER[$nom]:0:8}) était rouge. Elle compte verte ; la suite complète n'est revue verte que par la CI de fin de lot.")
+    fi
   elif [ "$rc" -eq 2 ] && [ -n "$sortie2" ]; then
     ETAT[$nom]=ok
     lignes+=("- non joué **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner, la CI de fin de lot jugera) : \`$cmd\`, journal \`$log\`")
   else
     ETAT[$nom]=rouge
     motif="sortie $rc"; [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] && motif="arrêtée au délai de $DELAI s"
-    lignes+=("- ROUGE   **$nom** (${d} s, $motif) : \`$cmd\`, journal \`$log\`")
+    lignes+=("- ROUGE   **$nom** (${d} s, $motif${forme_txt:+, $forme_txt}) : \`$cmd\`, journal \`$log\`")
     rouges+=("$nom")
   fi
 done <"$LISTE"
 rm -rf "$T"  # dossiers temporaires de ce passage
 
 [ "$n" -gt 0 ] || { echo "fin-mecanique : aucune commande dans $LISTE" >&2; exit 2; }
-for nom in "${noms[@]}"; do printf '%s\t%s\t%s\n' "$nom" "${ETAT[$nom]}" "${SHA[$nom]}"; done >"$J/etat.tsv"
+# nom, état, tête : format lu par le lanceur et d'autres outils ; forme jouée et tête du dernier passage complet ajoutées
+# en fin de ligne
+for nom in "${noms[@]}"; do
+  printf '%s\t%s\t%s\t%s\t%s\n' "$nom" "${ETAT[$nom]}" "${SHA[$nom]}" "${FORME[$nom]}" "${ENTIER[$nom]}"
+done >"$J/etat.tsv"
 echo "## Partie mécanique de la fin de lot : $APP, tête $(git rev-parse --short HEAD 2>/dev/null) ($(git rev-parse --abbrev-ref HEAD 2>/dev/null)), $(date '+%d/%m %H:%M')"
 echo
 dont=""; [ "$repris" -gt 0 ] && dont=", dont $repris verte(s) au passage précédent et non rejouée(s)"
+[ "$cibles" -gt 0 ] && dont="$dont, $cibles commande(s) longue(s) en forme ciblée"
 if [ ${#rouges[@]} -eq 0 ]; then echo "Verdict : **VERT** ($n commandes$dont)."; else echo "Verdict : **ROUGE**, ${#rouges[@]} commande(s) sur $n : ${rouges[*]}."; fi
+# une ligne pour le log de chaîne du lanceur : ce qui a été joué des commandes longues
+[ ${#longues[@]} -gt 0 ] && { echo; echo "Commandes longues : $(printf '%s ; ' "${longues[@]}" | sed 's/ ; $//')"; }
+[ -n "$REPRISE" ] && [ "$cibles" -gt 0 ] && { echo; echo "Reprise (tête d'avant ${REPRISE:0:8}) : commandes longues jouées dans leur forme ciblée ; la suite complète est jouée une seule fois, par la CI de fin de reprise."; }
+for a in "${avertis[@]}"; do echo; echo "**Attention** : $a"; done
 echo
 echo "Jouées par le lanceur, sans Claude, dans \`$DEPOT\`, avec $W workers (\`W=$W\`, \`J=$J\`, \`T=$T\`, \`BASE=$BASE\`, \`E2E_PORT=$E2E_PORT\`) :"
 echo

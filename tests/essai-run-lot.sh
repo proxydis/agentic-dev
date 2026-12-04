@@ -2,7 +2,8 @@
 # Essai de bout en bout de run-lot.sh, sans réseau ni Claude : deux dépôts git locaux (back, front) avec leurs remotes
 # nus, un faux `claude` qui fait ce que chaque étape demande, un faux `gh` qui tient les PR et la CI, un faux `curl`
 # pour Trello. Deux lots : un premier lot à trois voies avec la fin jouée en script (relecture, partie mécanique rouge
-# puis verte après une passe de correction), puis sa reprise, sans script, relue sur son seul diff.
+# puis verte après une passe de correction), puis sa reprise, sans script, relue sur son seul diff, puis deux reprises
+# avec script : commandes longues en forme ciblée, puis MECA_CIBLE=0 (retour arrière).
 # Durée : trois minutes environ (chaque étape CI de fin de lot attend 60 s avant de lire un verdict).
 #   bash tests/essai-run-lot.sh      (sortie 0 = tout passe)
 #   RUN_LOT_ESSAI=/chemin/run-lot.sh bash tests/essai-run-lot.sh    essaie une copie d'atelier avant de l'installer
@@ -30,6 +31,7 @@ chmod +x "$T/bin/claude" "$T/bin/gh" "$T/bin/curl"
 # le lanceur et le script de fin sont copiés : leurs créneaux (slots/) restent dans le dossier de l'essai
 cp "${RUN_LOT_ESSAI:-$RACINE/run-lot.sh}" "$T/run-lot.sh"
 cp "$RACINE/fin-mecanique.sh" "$T/fin-mecanique.sh"; chmod +x "$T/fin-mecanique.sh"
+cp "$RACINE/cible-tests.py" "$T/cible-tests.py"
 cp "$RACINE/garde-passe.py" "$T/garde-passe.py"
 cat >"$T/run-lot.conf" <<EOF
 PATH_LOT="$T/bin:/usr/local/bin:/usr/bin:/bin"
@@ -184,6 +186,37 @@ verifier 'grep -q "Au plus 4 workers" "$T/logs/essai-100r1-RA.prompt.md"' "deux 
 verifier '! grep -q "^garde : " "$T/logs/essai-100r1-FINB.log"' "sans script, la passe FIN lance la suite : pas de garde"
 verifier 'grep -q "##### essai-100r1 terminé : A rc=0, B rc=0, FIN rc=0, CI rc=0" "$CHAINE_R"' "ligne de fin de la reprise, sans voie C"
 
+# ---------------------------------------------------------------- reprise avec script : forme ciblée
+echo "5. reprise avec la fin en script : suite longue en forme ciblée sur le diff de la reprise"
+AVANT2=$(git -C "$T/back" ls-remote origin refs/heads/feat/1.0.0-lot | cut -f1)
+mkdir -p "$T/lot-r2" "$T/lot-r3"
+sed 's/PREFIX=essai-100/PREFIX=essai-100r2/' "$T/lot/lot.conf" >"$T/lot-r2/lot.conf"
+printf 'RA2 A back 1 feat/1.0.0-lot release/1.0.0\nFINB FIN back - feat/1.0.0-lot release/1.0.0\n' >"$T/lot-r2/etapes.txt"
+echo "Étape RA2 : ajoute le fichier tests/test_r2.py. Base : release/1.0.0." >"$T/lot-r2/step-RA2.md"
+cp "$T/lot/card-1.md" "$T/lot/common-back.md" "$T/lot/common-front.md" "$T/lot-r2/"
+# la suite complète compte ses passages ; la forme ciblée n'est verte que si sa liste porte le test de la reprise
+cat >"$T/lot-r2/fin-mecanique-back.txt" <<EOC
+tests long | echo complet >>$T/r2-complet
+tests-cible cible-de=tests | grep -qx tests/test_r2.py "\$CIBLE"
+EOC
+CHAINE_R2=$T/logs/essai-100r2-impl-chain.log
+bash "$T/run-lot.sh" "$T/lot-r2" impl >/dev/null 2>&1
+verifier '[ $? -eq 0 ] && grep -q "reprise (back) : tête d.avant ${AVANT2:0:9}" "$CHAINE_R2"' "run-lot impl : sortie 0, reprise reconnue"
+verifier 'grep -q "partie mécanique sans Claude .*reprise depuis ${AVANT2:0:9} : commandes longues en forme ciblée" "$CHAINE_R2"' \
+  "mode reprise posé pour la partie mécanique"
+verifier 'grep -q "étape FINB : commandes longues : tests ciblée : 1 fichiers, 0 tests rouges" "$CHAINE_R2" && [ ! -e "$T/r2-complet" ]' \
+  "log de chaîne : « ciblée : 1 fichiers, 0 tests rouges », suite complète non jouée"
+verifier 'grep -q "OK étape FINB : partie mécanique verte" "$CHAINE_R2" && grep -q "##### essai-100r2 terminé : A rc=0, B rc=0, FIN rc=0, CI rc=0" "$CHAINE_R2"' \
+  "partie mécanique verte, lot terminé"
+echo "6. même reprise avec MECA_CIBLE=0 : suite complète, comme avant"
+sed 's/PREFIX=essai-100/PREFIX=essai-100r3/' "$T/lot/lot.conf" >"$T/lot-r3/lot.conf"
+echo 'FINB FIN back - feat/1.0.0-lot release/1.0.0' >"$T/lot-r3/etapes.txt"
+cp "$T/lot-r2/fin-mecanique-back.txt" "$T/lot/common-back.md" "$T/lot/common-front.md" "$T/lot-r3/"
+CHAINE_R3=$T/logs/essai-100r3-impl-chain.log
+MECA_CIBLE=0 bash "$T/run-lot.sh" "$T/lot-r3" impl >/dev/null 2>&1
+verifier '[ $? -eq 0 ] && grep -q "étape FINB : commandes longues : tests complète" "$CHAINE_R3" && [ "$(wc -l <"$T/r2-complet")" -eq 1 ] && ! grep -q "forme ciblée" "$CHAINE_R3"' \
+  "retour arrière : suite complète jouée, aucune forme ciblée"
+
 echo
-if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; fi
+if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; tail -n 15 "${CHAINE_R2:-/dev/null}" 2>/dev/null; fi
 [ "$ECHECS" -eq 0 ]

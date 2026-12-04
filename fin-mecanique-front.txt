@@ -7,5 +7,9 @@ tests       | pnpm exec vitest run --maxWorkers=$W
 build       | pnpm build
 # e2e après le build seulement : sautés si le build est rouge.
 e2e apres=build long | E2E_PORT=$E2E_PORT pnpm run test:e2e
+# Forme ciblée des e2e : les fichiers de test e2e touchés et ceux rouges au passage précédent, passés au lanceur des e2e
+# par E2E_FICHIERS (noms séparés par des espaces). Si votre lanceur ne lit pas cette variable, cible-tests.py sort en 2
+# et la commande complète est jouée (repli dit au rapport).
+e2e-cible cible-de=e2e selection=front-e2e | E2E_FICHIERS="$(tr '\n' ' ' <"$CIBLE")" E2E_PORT=$E2E_PORT pnpm run test:e2e
 audit       | pnpm audit --prod
 verif sortie2=non-joue | if [ -n "$VERIF" ]; then $VERIF "$PWD" $BASE; else exit 2; fi

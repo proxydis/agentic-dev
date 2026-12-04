@@ -5,5 +5,9 @@ ruff        | .venv/bin/ruff check .
 mypy        | .venv/bin/mypy .
 # Suite complète. Dossiers temporaires dans $T (hors de /tmp et de tout dépôt git), effacés après chaque test.
 tests long  | TMPDIR=$T/tmp .venv/bin/pytest -n $W -p no:cacheprovider -q --basetemp $T/pt -o tmp_path_retention_policy=none
+# Forme ciblée (reprise, ou rouge après une correction ; voir l'en-tête de fin-mecanique.sh) : mêmes options, sur la
+# liste $CIBLE (fichiers et identifiants `chemin::test`, un par ligne ; xargs garde les identifiants paramétrés qui
+# contiennent des espaces).
+tests-cible cible-de=tests | xargs -r -d '\n' -a "$CIBLE" env TMPDIR=$T/tmp .venv/bin/pytest -n $W -p no:cacheprovider -q --basetemp $T/pt -o tmp_path_retention_policy=none
 # Vérification avant poussée (VERIF_FIN de run-lot.sh), si elle est réglée ; sortie 2 : n'a pas pu tourner.
 verif sortie2=non-joue | if [ -n "$VERIF" ]; then $VERIF "$PWD" $BASE; else exit 2; fi

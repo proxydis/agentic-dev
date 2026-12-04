@@ -46,6 +46,12 @@ MAX_TOURS_FIN=${MAX_TOURS_FIN:-3}
 #    suite complète d'une appli et les e2e de l'autre, ensemble, dépassent vite la mémoire d'une petite machine.
 #    FIN_PARALLELE=0 : une seule file, comme avant.
 FIN_PARALLELE=${FIN_PARALLELE:-1}
+# Reprise allégée : en reprise, la partie mécanique joue les commandes longues dans leur forme ciblée (tests touchés
+# depuis la tête d'avant la reprise, tests rouges du passage précédent), à chaque passage ; la suite complète n'est jouée
+# qu'une fois, par la CI de fin de reprise. Sur un lot réel, une reprise d'un seul défaut a rejoué trois fois la suite
+# complète (plus de 65 min chacune) pour 2 rouges connus dès le premier passage. MECA_CIBLE=0 : comportement d'avant.
+MECA_CIBLE=${MECA_CIBLE:-1}
+MECA_CIBLE_MAX=${MECA_CIBLE_MAX:-400}
 # Reprise : tête de la branche du lot avant la reprise (la relecture de fin se limite au diff depuis cette tête).
 # Dans un cycle de lot, elle est notée toute seule au premier lancement d'un PREFIX quand le cycle est en correction
 # (un verdict À REPRENDRE a été rendu) ; hors cycle, la donner dans lot.conf. « - » force la relecture du lot entier.
@@ -495,7 +501,8 @@ Passe de fin, correction. Le lanceur vient de jouer en script, sans Claude, la p
 (suite complète, lint, typage, build, e2e, contrôles de la liste de fin) : son rapport est en tête de ce prompt, avec le
 journal de chaque commande rouge. Corrige chaque rouge à la racine, sans affaiblir un test ni une règle. Ne rejoue
 que les commandes rouges, telles que le rapport les écrit, et les tests ciblés de ce que tu touches, au plus
-$workers workers : le lanceur rejoue la partie mécanique après ta poussée, sauf les commandes longues déjà vertes
+$workers workers : le lanceur rejoue la partie mécanique après ta poussée, sauf les commandes longues déjà vertes ;
+une commande longue rouge (suite du back, e2e) n'y est rejouée que sur ses tests rouges et les tests que tu touches
 (passage ${FIN_TOUR:-1} sur $MAX_TOURS_FIN, le dernier rouge arrête le lot). Ne touche donc pas, sans nécessité, à ce que
 couvrent les commandes vertes du rapport : seule la CI de fin de lot les rejouera. Un rouge qui ne vient pas du code (machine chargée, test instable, service injoignable) :
 rejoue la commande seule une fois ; si elle passe, ne change rien et dis-le en une ligne dans ta conclusion.
@@ -603,7 +610,7 @@ etape() {
 # fin-mecanique-<app>.txt (suite complète, lint, typage, build, e2e, audit…), puis l'état de la PR face à la release. Le rapport va dans <rapport>.
 # Retour : 0 vert, 1 rouge, 2 ni créneau ni mémoire, 3 n'a pas pu tourner (préparation, script).
 mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
-  local nom=$1 repo=$2 br=$3 base=$4 rapport=$5 tour=${6:-1} dir liste j rc n t0 allege="" fd
+  local nom=$1 repo=$2 br=$3 base=$4 rapport=$5 tour=${6:-1} dir liste j rc n t0 allege="" fd reprise="" longues
   dir=$(dossier "$repo" FIN) || return 3
   # une partie mécanique à la fois dans le lot : l'autre file de FIN attend ici, sans créneau pris
   exec {fd}>"$LOGS/$PREFIX-meca.lock"
@@ -615,9 +622,15 @@ mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
   [ "$tour" -gt 1 ] && allege=1
   liste=$LOT/fin-mecanique-$repo.txt; [ -f "$liste" ] || liste=""
   j=$LOGS/$PREFIX-$nom-meca
-  note "=== étape $nom : partie mécanique sans Claude ($repo, $br, $WORKERS_FIN workers, créneau $CRENEAU, passage $tour${allege:+, allégé : commandes longues déjà vertes non rejouées}, journaux $j)"
+  # reprise reconnue (REPRISE_DEPUIS_* ou tête de départ notée) : forme ciblée des commandes longues, à tous les passages
+  [ "$MECA_CIBLE" != 0 ] && reprise=$(depart_de "$repo")
+  note "=== étape $nom : partie mécanique sans Claude ($repo, $br, $WORKERS_FIN workers, créneau $CRENEAU, passage $tour${allege:+, allégé : commandes longues déjà vertes non rejouées, rouges rejouées en forme ciblée}${reprise:+, reprise depuis ${reprise:0:9} : commandes longues en forme ciblée}, journaux $j)"
   t0=$SECONDS
-  MECA_ALLEGE=$allege WORKERS=$WORKERS_FIN VERIF=$VERIF_FIN "$MECA" "$repo" "$dir" "origin/$REL" "$j" ${liste:+"$liste"} >"$rapport" 2>>"$CHAIN" {fd}>&-; rc=$?
+  MECA_ALLEGE=$allege MECA_REPRISE=$reprise MECA_CIBLE=$MECA_CIBLE MECA_CIBLE_MAX=$MECA_CIBLE_MAX WORKERS=$WORKERS_FIN VERIF=$VERIF_FIN \
+    "$MECA" "$repo" "$dir" "origin/$REL" "$j" ${liste:+"$liste"} >"$rapport" 2>>"$CHAIN" {fd}>&-; rc=$?
+  # ce qui a été joué des commandes longues, en une ligne (« ciblée : N fichiers, M tests rouges » ou « complète »)
+  longues=$(sed -n 's/^Commandes longues : //p' "$rapport" | head -n 1)
+  [ -n "$longues" ] && note "étape $nom : commandes longues : $longues"
   # PR en conflit avec la release : aucun run de PR ne partirait en fin de lot
   n=$(cd "$dir" && gh pr list --head "$br" --base "$REL" --state open --json number --jq '.[0].number // empty' 2>/dev/null)
   if [ "$rc" -le 1 ] && [ -n "$n" ] && [ "$(cd "$dir" && gh pr view "$n" --json mergeable --jq .mergeable 2>/dev/null)" = CONFLICTING ]; then
