@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Essai du passage allégé de fin-mecanique.sh (MECA_ALLEGE=1) et de la forme ciblée des commandes longues (reprise,
-# rouge puis ciblé, sélection vide, repli, MECA_CIBLE=0), sans réseau : des dépôts git locaux, des listes de commandes
+# rouge puis ciblé, sélection vide, repli hors reprise, sélection réduite en reprise, rouges d'abord,
+# MECA_REPRISE_COMPLETE=1, MECA_CIBLE=0), sans réseau : des dépôts git locaux, des listes de commandes
 # qui comptent leurs passages.   bash tests/essai-fin-mecanique.sh      (sortie 0 = tout passe ; quelques secondes)
 set -uo pipefail
 ICI=$(cd "$(dirname "$0")" && pwd)
@@ -35,8 +36,10 @@ verifier '[ "$(passages)" -eq 3 ] && ! grep -qF "repris" "$T/r5.md"' "e2e rejou�
 
 # ---------------------------------------------------------------- forme ciblée
 # Dépôt du back en miniature : la commande complète compte ses passages dans complet ; la forme ciblée copie sa liste
-# ($CIBLE) et compte les siens dans cible. La suite complète rougit tant que $T/suite-rouge existe, en nommant un
-# test rouge comme pytest ; la forme ciblée rougit tant que $T/cible-rouge existe.
+# ($CIBLE) dans vue, l'ajoute à vues (une liste par lancement, séparées par « == ») et compte ses lancements dans
+# cible. La suite complète rougit tant que $T/suite-rouge existe, en nommant un test rouge comme pytest ; la forme
+# ciblée rougit tant que $T/cible-rouge existe et que sa liste contient le test rouge test_x, ou tant que
+# $T/cible-rouge-tout existe.
 R=$T/b
 gb() { git -C "$R" -c user.name=e -c user.email=e@e.test "$@"; }
 mkdir -p "$R/app" "$R/tests"
@@ -47,11 +50,12 @@ DEPART=$(gb rev-parse HEAD)
 cat >"$T/liste-b.txt" <<EOF
 lint | true
 tests long | echo complet >>$T/complet; if [ -f $T/suite-rouge ]; then echo 'FAILED tests/test_b.py::test_x - assert 1 == 2'; exit 1; fi
-tests-cible cible-de=tests | cp "\$CIBLE" $T/vue; echo "\$DEPUIS" >$T/depuis; echo cible >>$T/cible; if [ -f $T/cible-rouge ]; then echo 'FAILED tests/test_b.py::test_x - encore'; exit 1; fi
+tests-cible cible-de=tests | cp "\$CIBLE" $T/vue; { cat "\$CIBLE"; echo ==; } >>$T/vues; echo "\$DEPUIS" >$T/depuis; echo cible >>$T/cible; if [ -f $T/cible-rouge-tout ] || { [ -f $T/cible-rouge ] && grep -q test_x "\$CIBLE"; }; then echo 'FAILED tests/test_b.py::test_x - encore'; exit 1; fi
 EOF
 mb() { MECA_DISQUE_MIO=1 MECA_TMP="$T/tmp" bash "$M" back "$R" origin/x "$T/jb$1" "$T/liste-b.txt"; }
 compte() { cat "$T/$1" 2>/dev/null | wc -l; }
-remise() { rm -f "$T/complet" "$T/cible" "$T/vue" "$T/depuis" "$T/suite-rouge" "$T/cible-rouge"; }
+remise() { rm -f "$T/complet" "$T/cible" "$T/vue" "$T/vues" "$T/depuis" "$T/suite-rouge" "$T/cible-rouge" "$T/cible-rouge-tout"; }
+vues() { tr '\n' ' ' <"$T/vues" 2>/dev/null; }  # listes jouées, dans l'ordre
 
 echo "6. reprise, premier passage : forme ciblée sur les tests touchés depuis la tête d'avant"
 echo 'import app.a  # modifié' >"$R/tests/test_a.py"; gb commit -qam "test_a"
@@ -76,36 +80,51 @@ mb 8 >"$T/r8a.md"; rc=$?
 verifier '[ $rc -eq 1 ] && [ "$(compte complet)" -eq 1 ] && [ "$(compte cible)" -eq 0 ]' "premier passage d'un lot : suite complète, rouge"
 H1=$(gb rev-parse HEAD); echo 'X = 2' >"$R/app/a.py"; gb commit -qam correction
 MECA_ALLEGE=1 mb 8 >"$T/r8b.md"; rc=$?
-verifier '[ $rc -eq 0 ] && [ "$(compte complet)" -eq 1 ] && [ "$(compte cible)" -eq 1 ]' "après la correction : forme ciblée seulement, verte"
-verifier '[ "$(sort "$T/vue" | tr "\n" " ")" = "tests/test_a.py tests/test_b.py::test_x " ] && [ "$(cat "$T/depuis")" = "$H1" ]' \
+verifier '[ $rc -eq 0 ] && [ "$(compte complet)" -eq 1 ] && [ "$(compte cible)" -eq 2 ]' "après la correction : forme ciblée seulement (deux lancements), verte"
+verifier '[ "$(sort "$T/jb8/tests-cible.txt" | tr "\n" " ")" = "tests/test_a.py tests/test_b.py::test_x " ] && [ "$(cat "$T/depuis")" = "$H1" ]' \
   "sélection : test rouge du journal + test qui importe le module corrigé, depuis la tête du passage rouge"
+verifier '[ "$(vues)" = "tests/test_b.py::test_x == tests/test_a.py == " ] && grep -qF "rouges rejoués seuls d'"'"'abord : 1 verts" "$T/r8b.md"' \
+  "rouges d'abord : le rouge seul, vert, puis le reste de la sélection (sans le rouge)"
 verifier 'grep -q "^Verdict : \*\*VERT\*\*" "$T/r8b.md" && grep -q "vert dans sa forme ciblée seulement" "$T/r8b.md" && grep -q "CI de fin de lot" "$T/r8b.md"' \
   "vert, et le rapport dit en clair que la suite complète verte n'est vue que par la CI"
 verifier '[ "$(awk -F"\t" "\$1 == \"tests\" {print \$5}" "$T/jb8/etat.tsv")" = "$H1" ]' "etat.tsv garde la tête du dernier passage complet"
 MECA_ALLEGE=1 mb 8 >"$T/r8c.md"
-verifier '[ "$(compte cible)" -eq 1 ] && grep -qF "repris  **tests**" "$T/r8c.md" && grep -q "forme ciblée (passage précédent)" "$T/r8c.md"' \
+verifier '[ "$(compte cible)" -eq 2 ] && grep -qF "repris  **tests**" "$T/r8c.md" && grep -q "forme ciblée (passage précédent)" "$T/r8c.md"' \
   "passage suivant : reprise verte, l'avertissement reste"
 
 echo "9. reprise : rouge en forme ciblée, puis ciblée de nouveau sur ses rouges"
-remise; touch "$T/cible-rouge"; H=$(gb rev-parse HEAD)
+remise; touch "$T/cible-rouge-tout"; H=$(gb rev-parse HEAD)
 echo 'import app.a  # encore' >"$R/tests/test_a.py"; gb commit -qam test_a2
 MECA_REPRISE=$H mb 9 >"$T/r9a.md"; rc=$?
 verifier '[ $rc -eq 1 ] && [ "$(compte complet)" -eq 0 ] && [ "$(compte cible)" -eq 1 ]' "forme ciblée rouge"
-rm "$T/cible-rouge"; H2=$(gb rev-parse HEAD); echo doc2 >"$R/LISEZMOI"; gb commit -qam doc2
+rm "$T/cible-rouge-tout"; H2=$(gb rev-parse HEAD); echo doc2 >"$R/LISEZMOI"; gb commit -qam doc2
 MECA_REPRISE=$H MECA_ALLEGE=1 mb 9 >"$T/r9b.md"; rc=$?
 verifier '[ $rc -eq 0 ] && [ "$(compte complet)" -eq 0 ] && [ "$(compte cible)" -eq 2 ] && [ "$(cat "$T/vue")" = "tests/test_b.py::test_x" ] && [ "$(cat "$T/depuis")" = "$H2" ]' \
   "rejouée en forme ciblée sur le seul test rouge (rien de touché depuis), jamais en entier"
 
-echo "10. repli sur la commande complète : sélection trop large, fichier de configuration modifié"
+echo "10. reprise trop large : sélection réduite, jamais la suite complète ; MECA_REPRISE_COMPLETE=1 ; configuration"
 remise; H=$(gb rev-parse HEAD)
-echo 'import app.a  # 3' >"$R/tests/test_a.py"; echo 'pass  # 3' >"$R/tests/test_b.py"; gb commit -qam deux
-MECA_CIBLE_MAX=1 MECA_REPRISE=$H mb 10 >"$T/r10a.md"
-verifier '[ "$(compte complet)" -eq 1 ] && [ "$(compte cible)" -eq 0 ] && grep -q "complète : repli, .*MECA_CIBLE_MAX=1" "$T/r10a.md"' \
-  "plus de MECA_CIBLE_MAX fichiers : commande complète, repli dit au rapport"
-H=$(gb rev-parse HEAD); echo '# conf' >"$R/tests/conftest.py"; gb add -A; gb commit -qm conftest
-MECA_REPRISE=$H mb 10 >"$T/r10b.md"
-verifier '[ "$(compte complet)" -eq 2 ] && grep -q "repli, fichier de configuration des tests modifié : tests/conftest.py" "$T/r10b.md" && grep -q "tests complète (repli" "$T/r10b.md"' \
-  "conftest.py modifié : commande complète, repli dit au rapport"
+# test_b modifié (étage 0, 1 fichier) ; app/a.py modifié, importé par test_a (profondeur 1) : 2 fichiers > 1
+echo 'X = 3' >"$R/app/a.py"; echo 'pass  # 3' >"$R/tests/test_b.py"; gb commit -qam deux
+MECA_CIBLE_MAX=1 MECA_REPRISE=$H mb 10 >"$T/r10a.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ "$(compte complet)" -eq 0 ] && [ "$(compte cible)" -eq 1 ] && [ "$(cat "$T/vue")" = tests/test_b.py ]' \
+  "plus de MECA_CIBLE_MAX fichiers en reprise : suite complète non jouée, sélection réduite au test modifié"
+verifier 'grep -qF "ciblée réduite : 1 fichiers (tests modifiés, aucun importeur ; profondeur 1 non prise (1 fichiers de plus, ne tient pas en entier) ; fermeture complète : 2 fichiers, laissée à la CI)" "$T/r10a.md" && grep -q "^Commandes longues : tests ciblée réduite : 1 fichiers (" "$T/r10a.md" && ! grep -q repli "$T/r10a.md"' \
+  "rapport et ligne du log de chaîne : « ciblée réduite », profondeur, fermeture laissée à la CI ; pas de repli"
+MECA_REPRISE_COMPLETE=1 MECA_CIBLE_MAX=1 MECA_REPRISE=$H mb 10 >"$T/r10b.md"
+verifier '[ "$(compte complet)" -eq 1 ] && [ "$(compte cible)" -eq 1 ] && grep -q "complète : repli, .*MECA_CIBLE_MAX" "$T/r10b.md"' \
+  "MECA_REPRISE_COMPLETE=1 : l'ancien repli sur la commande complète en reprise"
+H=$(gb rev-parse HEAD); echo '# conf' >"$R/tests/conftest.py"; echo 'import app.a  # 4' >"$R/tests/test_a.py"; gb add -A; gb commit -qm conftest
+MECA_REPRISE=$H mb 10 >"$T/r10c.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ "$(compte complet)" -eq 1 ] && [ "$(compte cible)" -eq 2 ] && [ "$(cat "$T/vue")" = tests/test_a.py ]' \
+  "conftest.py modifié en reprise : pas de suite complète, même sélection"
+verifier '[ "$(sed -n 3p "$T/r10c.md")" = "**Attention** : configuration des tests modifiée : la suite complète est laissée à la CI (\`tests\`, reprise : \`tests/conftest.py\`)." ] && grep -q "^Commandes longues : tests ciblée : 1 fichiers, 0 tests rouges, configuration des tests modifiée" "$T/r10c.md"' \
+  "avertissement en tête du rapport (avant le verdict) et dans la ligne du log de chaîne"
+remise; touch "$T/suite-rouge"; mb 10h >/dev/null
+rm "$T/suite-rouge"; echo '# conf 2' >"$R/tests/conftest.py"; gb commit -qam conftest2
+MECA_ALLEGE=1 mb 10h >"$T/r10d.md"
+verifier '[ "$(compte complet)" -eq 2 ] && [ "$(compte cible)" -eq 0 ] && grep -q "repli, fichier de configuration des tests modifié : tests/conftest.py" "$T/r10d.md" && grep -q "tests complète (repli" "$T/r10d.md"' \
+  "hors reprise, rien ne change : conftest.py modifié après un rouge, repli sur la commande complète"
 
 echo "11. retour arrière : MECA_CIBLE=0, en reprise et après un rouge"
 remise; touch "$T/suite-rouge"
@@ -114,6 +133,27 @@ rm "$T/suite-rouge"
 MECA_CIBLE=0 MECA_REPRISE=$DEPART MECA_ALLEGE=1 mb 11 >"$T/r11b.md"
 verifier '[ "$(compte complet)" -eq 2 ] && [ "$(compte cible)" -eq 0 ] && ! grep -q "ciblée" "$T/r11a.md" "$T/r11b.md"' \
   "suite complète aux deux passages, comme avant"
+echo "12. rouges d'abord : un rouge qui reste arrête la commande, le reste de la sélection n'est pas joué"
+remise; touch "$T/cible-rouge"; H=$(gb rev-parse HEAD)
+echo 'import app.a  # 5' >"$R/tests/test_a.py"; gb commit -qam test_a5
+MECA_REPRISE=$H mb 12 >"$T/r12a.md"   # premier passage de la reprise : ciblée sur test_a, verte (pas de test_x)
+echo 'FAILED tests/test_b.py::test_x - assert' >"$T/jb12/tests.log"; sed -i 's/\tok\t/\trouge\t/' "$T/jb12/etat.tsv"
+echo 'import app.a  # 6' >"$R/tests/test_a.py"; gb commit -qam test_a6
+MECA_REPRISE=$H MECA_ALLEGE=1 mb 12 >"$T/r12b.md"; rc=$?
+verifier '[ $rc -eq 1 ] && [ "$(compte cible)" -eq 2 ] && [ "$(cat "$T/vue")" = tests/test_b.py::test_x ] && [ "$(compte complet)" -eq 0 ]' \
+  "le rouge seul est rejoué, rouge encore : test_a (touché) n'est pas joué"
+verifier 'grep -qF "rouges rejoués seuls : 1 encore rouges sur 1, le reste de la sélection n'"'"'a pas été joué" "$T/r12b.md" && grep -q "^Commandes longues : .*rouges rejoués seuls : 1 encore rouges sur 1" "$T/r12b.md" && grep -qF "FAILED tests/test_b.py::test_x" "$T/jb12/tests.log"' \
+  "rapport et log de chaîne le disent ; le journal garde le rouge pour le passage suivant"
+rm "$T/cible-rouge"; echo 'import app.a  # 7' >"$R/tests/test_a.py"; gb commit -qam test_a7
+MECA_REPRISE=$H MECA_ALLEGE=1 mb 12 >"$T/r12c.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ "$(compte cible)" -eq 4 ] && [ "$(tail -n 4 "$T/vues" | tr "\n" " ")" = "tests/test_b.py::test_x == tests/test_a.py == " ]' \
+  "rouge corrigé : rejoué seul, vert, puis le reste (test_a)"
+
+echo "13. reprise, journal rouge sans test lisible : repli complet (on ne sait pas ce qui est rouge)"
+echo 'Timeout' >"$T/jb12/tests.log"; sed -i 's/\tok\t/\trouge\t/' "$T/jb12/etat.tsv"
+MECA_REPRISE=$H MECA_ALLEGE=1 mb 12 >"$T/r13.md"
+verifier '[ "$(compte complet)" -eq 1 ] && grep -q "complète : repli, aucun test rouge lisible" "$T/r13.md"' "suite complète, motif au rapport"
+
 echo
 [ "$ECHECS" -eq 0 ] && echo "TOUT PASSE" || echo "$ECHECS ÉCHEC(S)"
 [ "$ECHECS" -eq 0 ]

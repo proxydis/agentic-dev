@@ -52,6 +52,16 @@ FIN_PARALLELE=${FIN_PARALLELE:-1}
 # complète (plus de 65 min chacune) pour 2 rouges connus dès le premier passage. MECA_CIBLE=0 : comportement d'avant.
 MECA_CIBLE=${MECA_CIBLE:-1}
 MECA_CIBLE_MAX=${MECA_CIBLE_MAX:-400}
+# En reprise, une sélection trop large n'est plus remplacée par la suite complète locale : sélection réduite (rouges,
+# tests modifiés, importeurs par profondeur entière sous MECA_CIBLE_MAX), la suite complète est laissée à la CI
+# (dès qu'un module atteint depuis le point d'entrée de l'application change, la fermeture donne vite plus de la moitié
+# des fichiers de test).
+# MECA_REPRISE_COMPLETE=1 : ancien repli sur la suite complète en reprise.
+MECA_REPRISE_COMPLETE=${MECA_REPRISE_COMPLETE:-}
+# Dossiers lus par cible-tests.py (son en-tête), passés à fin-mecanique.sh s'ils sont réglés.
+for v in CIBLE_SOURCES CIBLE_E2E_DOSSIER CIBLE_E2E_LANCEUR CIBLE_E2E_SUFFIXE CIBLE_E2E_NEUTRES; do
+  [ -n "${!v:-}" ] && export "${v?}"
+done
 # Reprise : tête de la branche du lot avant la reprise (la relecture de fin se limite au diff depuis cette tête).
 # Dans un cycle de lot, elle est notée toute seule au premier lancement d'un PREFIX quand le cycle est en correction
 # (un verdict À REPRENDRE a été rendu) ; hors cycle, la donner dans lot.conf. « - » force la relecture du lot entier.
@@ -677,9 +687,11 @@ mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
   [ "$MECA_CIBLE" != 0 ] && reprise=$(depart_de "$repo")
   note "=== étape $nom : partie mécanique sans Claude ($repo, $br, $WORKERS_FIN workers, créneau $CRENEAU, passage $tour${allege:+, allégé : commandes longues déjà vertes non rejouées, rouges rejouées en forme ciblée}${reprise:+, reprise depuis ${reprise:0:9} : commandes longues en forme ciblée}, journaux $j)"
   t0=$SECONDS
-  MECA_ALLEGE=$allege MECA_REPRISE=$reprise MECA_CIBLE=$MECA_CIBLE MECA_CIBLE_MAX=$MECA_CIBLE_MAX WORKERS=$WORKERS_FIN VERIF=$VERIF_FIN \
+  MECA_ALLEGE=$allege MECA_REPRISE=$reprise MECA_CIBLE=$MECA_CIBLE MECA_CIBLE_MAX=$MECA_CIBLE_MAX \
+    MECA_REPRISE_COMPLETE=$MECA_REPRISE_COMPLETE WORKERS=$WORKERS_FIN VERIF=$VERIF_FIN \
     "$MECA" "$repo" "$dir" "origin/$REL" "$j" ${liste:+"$liste"} >"$rapport" 2>>"$CHAIN" {fd}>&-; rc=$?
-  # ce qui a été joué des commandes longues, en une ligne (« ciblée : N fichiers, M tests rouges » ou « complète »)
+  # ce qui a été joué des commandes longues, en une ligne (« ciblée : N fichiers, M tests rouges », « ciblée réduite :
+  # N fichiers (…) », « complète », « rouges rejoués seuls : … »)
   longues=$(sed -n 's/^Commandes longues : //p' "$rapport" | head -n 1)
   [ -n "$longues" ] && note "étape $nom : commandes longues : $longues"
   # PR en conflit avec la release : aucun run de PR ne partirait en fin de lot

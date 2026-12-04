@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Essai de cible-tests.py (sélection des tests d'une forme ciblée de fin-mecanique.sh), sans réseau : un petit dépôt
-# fabriqué (app/ et tests/ du back, tests/playwright/ du front), des journaux pytest, vitest et e2e écrits à la main.
+# fabriqué (app/ et tests/ du back, tests/e2e/ du front), des journaux pytest, vitest et e2e écrits à la main ;
+# sélection réduite des reprises (--reduite).
 #   bash tests/essai-cible-tests.sh      (sortie 0 = tout passe ; quelques secondes)
 set -uo pipefail
 ICI=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +20,7 @@ a_seulement() {  # la sortie est exactement ces lignes (dans n'importe quel ordr
   [ "$(sort "$T/sortie")" = "$(printf '%s\n' "$@" | sort)" ]
 }
 
-mkdir -p "$R/app/sous" "$R/tests/unit" "$R/tests/support" "$R/tests/playwright"
+mkdir -p "$R/app/sous" "$R/tests/unit" "$R/tests/support" "$R/tests/e2e"
 git init -q "$R"
 # app/__init__.py écrirait un témoin s'il était exécuté : l'analyse doit rester statique
 printf 'open("%s/execute", "w").write("x")\n' "$T" >"$R/app/__init__.py"
@@ -37,10 +38,10 @@ echo 'from app.d import Y' >"$R/tests/unit/aide.py"          # module d'aide des
 echo 'from tests.unit.aide import Y' >"$R/tests/unit/test_aide.py"
 echo 'def f(:' >"$R/tests/unit/test_casse.py"                # syntaxe invalide : ignoré par l'analyse, sans erreur
 echo 'x = 1' >"$R/tests/support/outil.py"
-echo 'import x' >"$R/tests/playwright/carte.e2e.mjs"
-echo 'import x' >"$R/tests/playwright/menu.e2e.mjs"
-echo 'export {}' >"$R/tests/playwright/navigateur.mjs"
-echo '// lanceur sans liste de fichiers' >"$R/tests/playwright/lancer.mjs"
+echo 'import x' >"$R/tests/e2e/carte.e2e.mjs"
+echo 'import x' >"$R/tests/e2e/menu.e2e.mjs"
+echo 'export {}' >"$R/tests/e2e/navigateur.mjs"
+echo '// lanceur sans liste de fichiers' >"$R/tests/e2e/lancer.mjs"
 commit base; BASE=$(g rev-parse HEAD)
 
 echo "1. back : module modifié, import direct, par un module, transitif et relatif"
@@ -69,6 +70,10 @@ cible back "$H" --rouges "$T/pytest.log"
 verifier '[ $rc -eq 0 ] && a_seulement tests/unit/test_aide.py tests/unit/test_neuf.py "tests/unit/test_d.py::test_y[cas 1]"' \
   "identifiant rouge gardé (paramètre à espace compris), rouge d'un fichier déjà choisi absorbé, fichier disparu ignoré"
 verifier 'grep -q "3 test(s) rouge(s)" "$T/err" && grep -q "test_disparu.py ignoré" "$T/err"' "bilan : 3 rouges lus, le disparu signalé"
+printf 'FAILED tests/unit/test_d.py::test_y[deux-au-seuil]@c18_groupe - assert\nFAILED tests/unit/test_d.py::test_m[a@b] - x\n' >"$T/xdist.log"
+cible back "$H" --rouges "$T/xdist.log"
+verifier '[ $rc -eq 0 ] && grep -qx "tests/unit/test_d.py::test_y\[deux-au-seuil\]" "$T/sortie" && grep -qxF "tests/unit/test_d.py::test_m[a@b]" "$T/sortie"' \
+  "suffixe de groupe xdist (@groupe) retiré, @ d'un paramètre gardé"
 echo "........" >"$T/vide.log"
 cible back "$H" --rouges "$T/vide.log"
 verifier '[ $rc -eq 2 ] && grep -q "aucun test rouge lisible" "$T/err"' "journal sans rouge lisible : sortie 2 (repli)"
@@ -94,20 +99,20 @@ cible back "$H"
 verifier '[ $rc -eq 0 ] && a_seulement tests/unit/test_d.py tests/unit/test_aide.py' "module supprimé : ses importeurs (directs et par aide.py) sont joués"
 
 echo "5. front e2e : lanceur sans E2E_FICHIERS, puis avec"
-H=$(g rev-parse HEAD); echo 'import y' >"$R/tests/playwright/carte.e2e.mjs"; commit carte
+H=$(g rev-parse HEAD); echo 'import y' >"$R/tests/e2e/carte.e2e.mjs"; commit carte
 cible front-e2e "$H"
 verifier '[ $rc -eq 2 ] && grep -q "ne lit pas encore E2E_FICHIERS" "$T/err"' "lanceur qui ignore E2E_FICHIERS : sortie 2 (repli)"
-echo 'const f = process.env.E2E_FICHIERS;' >"$R/tests/playwright/lancer.mjs"; commit lanceur
+echo 'const f = process.env.E2E_FICHIERS;' >"$R/tests/e2e/lancer.mjs"; commit lanceur
 cible front-e2e "$H"
 verifier '[ $rc -eq 3 ]' "lanceur e2e modifié dans le diff : sortie 3"
-H=$(g rev-parse HEAD); echo 'import z' >"$R/tests/playwright/carte.e2e.mjs"; commit carte2
+H=$(g rev-parse HEAD); echo 'import z' >"$R/tests/e2e/carte.e2e.mjs"; commit carte2
 printf '▶ menu.e2e.mjs\n✗ menu.e2e.mjs (12.0 s)\nTests navigateur : 1/2 verts\n  ✗ menu.e2e.mjs : 12.0 s\n' >"$T/e2e.log"
 cible front-e2e "$H" --rouges "$T/e2e.log"
-verifier '[ $rc -eq 0 ] && a_seulement tests/playwright/carte.e2e.mjs tests/playwright/menu.e2e.mjs' "e2e touché et e2e rouge du journal"
-H=$(g rev-parse HEAD); echo 'export const x = 1' >"$R/tests/playwright/navigateur.mjs"; commit nav
+verifier '[ $rc -eq 0 ] && a_seulement tests/e2e/carte.e2e.mjs tests/e2e/menu.e2e.mjs' "e2e touché et e2e rouge du journal"
+H=$(g rev-parse HEAD); echo 'export const x = 1' >"$R/tests/e2e/navigateur.mjs"; commit nav
 cible front-e2e "$H"
 verifier '[ $rc -eq 3 ] && grep -q "module partagé des e2e" "$T/err"' "module partagé des e2e modifié : sortie 3"
-H=$(g rev-parse HEAD); echo '[]' >"$R/tests/playwright/quarantaine.json"; commit quarantaine
+H=$(g rev-parse HEAD); echo '[]' >"$R/tests/e2e/quarantaine.json"; commit quarantaine
 cible front-e2e "$H"
 verifier '[ $rc -eq 0 ] && [ ! -s "$T/sortie" ]' "quarantaine.json seul : pas un repli, rien à jouer"
 
@@ -120,6 +125,43 @@ verifier '[ $rc -eq 0 ] && a_seulement tests/unit/carte.test.ts' "fichier rouge 
 H=$(g rev-parse HEAD); echo 'export default {}' >"$R/vitest.config.ts"; commit vitestconf
 cible front-unit "$H"; verifier '[ $rc -eq 3 ]' "vitest.config.ts modifié : sortie 3"
 cible inconnu "$H"; verifier '[ $rc -eq 2 ]' "mode inconnu : sortie 2"
+
+echo "7. back, sélection réduite (--reduite, en reprise) : par étages entiers sous le plafond"
+# dépôt à part : m modifié ; profondeur 1 = 2 fichiers (import direct) ; profondeur 2 = 3 fichiers (par n) ;
+# un fichier de test modifié ; deux rouges hors de la fermeture
+R=$T/r2
+mkdir -p "$R/app" "$R/tests"
+git init -q "$R"
+echo 'M = 1' >"$R/app/m.py"; echo 'from app.m import M' >"$R/app/n.py"
+for f in d1a d1b; do echo 'import app.m' >"$R/tests/test_$f.py"; done
+for f in d2a d2b d2c; do echo 'import app.n' >"$R/tests/test_$f.py"; done
+for f in mod r1 r2 autre; do echo 'pass' >"$R/tests/test_$f.py"; done
+commit base2; H=$(g rev-parse HEAD)
+echo 'M = 2' >"$R/app/m.py"; echo 'pass  # modifié' >"$R/tests/test_mod.py"; commit m
+printf 'FAILED tests/test_r1.py::test_x - assert\nFAILED tests/test_r2.py::test_y - assert\n' >"$T/r2.log"
+MECA_CIBLE_MAX=5 cible back "$H" --rouges "$T/r2.log"
+verifier '[ $rc -eq 3 ]' "sans --reduite : trop large, sortie 3 comme avant"
+MECA_CIBLE_MAX=6 cible back "$H" --rouges "$T/r2.log" --reduite --sortie-rouges "$T/rouges.txt"
+verifier '[ $rc -eq 0 ] && a_seulement tests/test_r1.py::test_x tests/test_r2.py::test_y tests/test_mod.py tests/test_d1a.py tests/test_d1b.py' \
+  "rouges + test modifié + profondeur 1 (5 fichiers) ; profondeur 2 refusée (3 de plus : 8 > 6), pas coupée"
+verifier 'tail -n 1 "$T/err" | grep -qF "5 fichier(s) de test, 2 test(s) rouge(s) ; réduite : rouges, tests modifiés, importeurs jusqu'"'"'à la profondeur 1 ; profondeur 2 non prise (3 fichiers de plus, ne tient pas en entier) ; fermeture complète : 8 fichiers, laissée à la CI"' \
+  "bilan : profondeur gardée, profondeur refusée, fermeture complète laissée à la CI"
+verifier '[ "$(cat "$T/rouges.txt")" = "$(printf "tests/test_r1.py::test_x\ntests/test_r2.py::test_y")" ]' "--sortie-rouges : les rouges retenus, un par ligne"
+MECA_CIBLE_MAX=8 cible back "$H" --rouges "$T/r2.log" --reduite
+verifier '[ $rc -eq 0 ] && [ "$(wc -l <"$T/sortie")" -eq 8 ] && tail -n 1 "$T/err" | grep -qx "8 fichier(s) de test, 2 test(s) rouge(s)"' \
+  "--reduite et tout tient : fermeture complète, bilan ordinaire"
+MECA_CIBLE_MAX=1 cible back "$H" --rouges "$T/r2.log" --reduite
+verifier '[ $rc -eq 0 ] && a_seulement tests/test_r1.py::test_x tests/test_r2.py::test_y && grep -q "réduite : rouges, sans les tests modifiés (1 fichiers, au-delà du plafond)" "$T/err"' \
+  "rouges toujours gardés, même au-delà du plafond (2 > 1) ; rien d'autre"
+MECA_CIBLE_MAX=3 cible back "$H" --reduite
+verifier '[ $rc -eq 0 ] && a_seulement tests/test_mod.py tests/test_d1a.py tests/test_d1b.py && grep -q "réduite : tests modifiés, importeurs jusqu" "$T/err"' \
+  "sans journal (premier passage de la reprise) : tests modifiés et profondeur 1"
+H2=$(g rev-parse HEAD); echo '# conf' >"$R/tests/conftest.py"; echo 'M = 3' >"$R/app/m.py"; commit conf2
+cible back "$H2"
+verifier '[ $rc -eq 3 ]' "configuration modifiée sans --reduite : sortie 3 comme avant"
+MECA_CIBLE_MAX=2 cible back "$H2" --reduite
+verifier '[ $rc -eq 0 ] && a_seulement tests/test_d1a.py tests/test_d1b.py && grep -q "^cible-tests : configuration des tests modifiée : tests/conftest.py ; la suite complète est laissée à la CI$" "$T/err" && tail -n 1 "$T/err" | grep -q "profondeur 1"' \
+  "configuration modifiée avec --reduite : même sélection réduite, avertissement avant le bilan"
 
 echo
 [ "$ECHECS" -eq 0 ] && echo "TOUT PASSE" || echo "$ECHECS ÉCHEC(S)"

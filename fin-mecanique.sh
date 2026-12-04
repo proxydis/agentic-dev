@@ -36,8 +36,23 @@
 #     est rejouée en entier ; verte en forme ciblée après un passage complet rouge, elle compte verte et le rapport le
 #     dit : la suite complète verte n'est vue que par la CI de fin de lot ;
 #   - sélection vide : rien n'est lancé, état vert, ligne « rien à jouer » ;
-#   - sélection trop large (plus de MECA_CIBLE_MAX fichiers de test, défaut 400), fichier de configuration des tests
-#     modifié, ou sélection impossible (cible-tests.py sort en 3 ou 2) : repli sur la commande complète, dit au rapport.
+#   - hors reprise, sélection trop large (plus de MECA_CIBLE_MAX fichiers de test, défaut 400), fichier de
+#     configuration des tests modifié, ou sélection impossible (cible-tests.py sort en 3 ou 2) : repli sur la commande
+#     complète, dit au rapport ;
+#   - en reprise, jamais de suite complète locale pour une sélection trop large (mesure sur un dépôt réel : dès qu'un
+#     module atteint depuis le point d'entrée de l'application change, la fermeture donne plus de la moitié des
+#     fichiers de test, et le repli rejouait la suite complète à chaque passage) : cible-tests.py --reduite garde les
+#     rouges, les tests modifiés, puis les importeurs par profondeur tant que la profondeur entière tient sous
+#     MECA_CIBLE_MAX (« ciblée réduite : N fichiers (…, importeurs jusqu'à la profondeur P ; fermeture complète :
+#     F fichiers, laissée à la CI) »). Fichier de configuration des tests modifié : même sélection réduite et un
+#     avertissement en tête du rapport. Sélection impossible (sortie 2, journal sans rouge lisible) : repli complet,
+#     parce qu'on ne sait pas ce qui est rouge. Un test hors sélection qui rougit n'est vu que par la CI de fin de
+#     reprise. MECA_REPRISE_COMPLETE=1 (environnement ou lot.conf) : retour au repli complet en reprise ;
+#   - rouges d'abord : après une correction (MECA_ALLEGE=1), une commande longue rouge au passage précédent et jouée
+#     en forme ciblée rejoue d'abord ses seuls tests rouges (liste $J/<nom>-rouges.txt, journal
+#     $J/<nom>-rouges.log quand ils passent) ; s'il en reste un rouge, elle s'arrête là, rouge, sans jouer le reste de
+#     la sélection ; s'ils sont tous verts, le reste de la sélection est joué. On sait en quelques minutes si la
+#     correction tient. Pas pour selection=front-unit (vitest --changed choisit lui-même le reste).
 # Le premier passage d'un lot qui n'est pas une reprise ne change pas : commandes complètes. MECA_CIBLE=0 : retour au
 # comportement d'avant (aucune forme ciblée, MECA_REPRISE ignoré).
 # Variables offertes aux commandes : $W (workers), $J (dossier des journaux), $T (dossier temporaire du passage, hors
@@ -91,6 +106,7 @@ TETE=$(git rev-parse HEAD 2>/dev/null)
 CIBLER=${MECA_CIBLE:-1}  # 0 : comportement d'avant (aucune forme ciblée)
 REPRISE=${MECA_REPRISE:-}; [ "$CIBLER" = 0 ] && REPRISE=
 CIBLE_TESTS=${CIBLE_TESTS:-$HERE/cible-tests.py}
+REDUIRE=""; [ -n "$REPRISE" ] && [ "${MECA_REPRISE_COMPLETE:-}" != 1 ] && REDUIRE=1  # sélection réduite en reprise
 declare -A ETAT=() SHA=() AVANT=() AVANT_SHA=() AVANT_FORME=() AVANT_ENTIER=() FORME=() ENTIER=()
 declare -A CIBLE_CMD=() CIBLE_SEL=()
 # l'état d'avant est toujours lu (la tête du dernier passage complet se transmet d'un passage à l'autre), mais il ne
@@ -110,7 +126,7 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   for o in $opts; do case $o in cible-de=*) de=${o#cible-de=} ;; selection=*) sel=${o#selection=} ;; esac; done
   [ -n "$de" ] && { CIBLE_CMD[$de]=$cmd; CIBLE_SEL[$de]=$sel; }
 done <"$LISTE"
-lignes=() rouges=() noms=() longues=() avertis=() repris=0 cibles=0 n=0
+lignes=() rouges=() noms=() longues=() avertis=() entetes=() repris=0 cibles=0 n=0
 while IFS= read -r ligne || [ -n "$ligne" ]; do
   case $ligne in ''|'#'*) continue ;; esac
   tete=${ligne%%|*}; cmd=${ligne#*|}; cmd=${cmd# }
@@ -142,7 +158,7 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   log=$J/$nom.log
   # Forme ciblée ? (voir l'en-tête) depuis = sha à partir duquel compter les tests touchés ; rouges = journal du
   # passage précédent, lu avant d'être écrasé par celui-ci
-  depuis="" journal_rouges="" forme_txt="" cible=""
+  depuis="" journal_rouges="" forme_txt="" cible="" seuls=""
   if [ -n "$long" ] && [ "$CIBLER" != 0 ] && [ -n "${CIBLE_CMD[$nom]:-}" ]; then
     rouge_avant=""; [ "${MECA_ALLEGE:-}" = 1 ] && [ "${AVANT[$nom]:-}" = rouge ] && rouge_avant=1
     if [ -n "$rouge_avant" ] && [ -n "${AVANT_SHA[$nom]:-}" ] && git merge-base --is-ancestor "${AVANT_SHA[$nom]}" HEAD 2>/dev/null \
@@ -154,35 +170,82 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   fi
   if [ -n "$depuis" ]; then
     cible=$J/$nom-cible.txt
+    [ -n "$journal_rouges" ] && [ "${CIBLE_SEL[$nom]}" != front-unit ] && seuls=$J/$nom-rouges.txt
+    rm -f "$J/$nom-rouges.txt" "$J/$nom-rouges.log" "$J/$nom-reste.txt"
     python3 -I "$CIBLE_TESTS" "${CIBLE_SEL[$nom]}" "$DEPOT" "$depuis" ${journal_rouges:+--rouges "$journal_rouges"} \
-      >"$cible" 2>"$T/cible.err" </dev/null
+      ${seuls:+--sortie-rouges "$seuls"} ${REDUIRE:+--reduite} >"$cible" 2>"$T/cible.err" </dev/null
     rc_cible=$?
-    bilan=$(grep -v '^cible-tests : rouge .* ignoré' "$T/cible.err" | tail -n 1 | sed 's/^cible-tests : //')
+    # dernière ligne : le bilan (« N fichier(s) de test, M test(s) rouge(s)[ ; réduite : …] ») ou le motif du repli
+    bilan=$(tail -n 1 "$T/cible.err" | sed 's/^cible-tests : //')
+    reduite=$(sed -n 's/^[0-9]* fichier(s) de test, [0-9]* test(s) rouge(s) ; réduite : //p' <<<"$bilan")
+    conf=$(sed -n 's/^cible-tests : configuration des tests modifiée : \(.*\) ; la suite complète est laissée à la CI$/\1/p' "$T/cible.err")
+    if [ "$rc_cible" -eq 0 ] && [ -n "$conf" ]; then
+      entetes+=("**Attention** : configuration des tests modifiée : la suite complète est laissée à la CI (\`$nom\`, reprise : \`$conf\`).")
+    fi
     quoi="tests touchés depuis ${depuis:0:8}${journal_rouges:+ et tests rouges du passage précédent}"
     if [ "$rc_cible" -eq 0 ] && [ ! -s "$cible" ] && [ "${CIBLE_SEL[$nom]}" != front-unit ]; then
       # front-unit : la liste ne porte que les rouges, vitest --changed choisit le reste ; jamais « rien à jouer »
       ETAT[$nom]=ok; FORME[$nom]=rien; cibles=$((cibles + 1))
-      lignes+=("- rien à jouer **$nom** : aucun des $quoi (forme ciblée, rien n'est lancé ; la CI joue la suite complète)")
-      longues+=("$nom ciblée : rien à jouer")
+      if [ -n "$reduite" ]; then  # rien ne tient sous le plafond, et pas de rouge
+        lignes+=("- rien à jouer **$nom** : sélection réduite vide ($reduite ; rien n'est lancé)")
+        longues+=("$nom ciblée réduite : 0 fichiers ($reduite)")
+      else
+        lignes+=("- rien à jouer **$nom** : aucun des $quoi (forme ciblée, rien n'est lancé ; la CI joue la suite complète)")
+        longues+=("$nom ciblée : rien à jouer")
+      fi
+      [ -n "$conf" ] && longues[${#longues[@]}-1]+=", configuration des tests modifiée : suite complète laissée à la CI"
       continue
     elif [ "$rc_cible" -eq 0 ]; then
       FORME[$nom]=ciblee; cibles=$((cibles + 1))
-      nf=$(sed -n 's/^\([0-9]*\) fichier(s) de test, \([0-9]*\) test(s) rouge(s)$/\1/p' <<<"$bilan")
-      nr=$(sed -n 's/^\([0-9]*\) fichier(s) de test, \([0-9]*\) test(s) rouge(s)$/\2/p' <<<"$bilan")
-      forme_txt="ciblée : ${nf:-?} fichier(s), ${nr:-?} test(s) rouge(s), $quoi ; liste \`$cible\`"
-      longues+=("$nom ciblée : ${nf:-?} fichiers, ${nr:-?} tests rouges")
+      nf=$(sed -n 's/^\([0-9]*\) fichier(s) de test, \([0-9]*\) test(s) rouge(s)\( ; .*\)\{0,1\}$/\1/p' <<<"$bilan")
+      nr=$(sed -n 's/^\([0-9]*\) fichier(s) de test, \([0-9]*\) test(s) rouge(s)\( ; .*\)\{0,1\}$/\2/p' <<<"$bilan")
+      if [ -n "$reduite" ]; then
+        forme_txt="ciblée réduite : ${nf:-?} fichiers ($reduite), $quoi ; liste \`$cible\`"
+        longues+=("$nom ciblée réduite : ${nf:-?} fichiers ($reduite)")
+      else
+        forme_txt="ciblée : ${nf:-?} fichier(s), ${nr:-?} test(s) rouge(s), $quoi ; liste \`$cible\`"
+        longues+=("$nom ciblée : ${nf:-?} fichiers, ${nr:-?} tests rouges")
+      fi
+      [ -n "$conf" ] && longues[${#longues[@]}-1]+=", configuration des tests modifiée : suite complète laissée à la CI"
       cmd=${CIBLE_CMD[$nom]}
     else
       forme_txt="complète : repli, ${bilan:-cible-tests.py sorti en $rc_cible}"
       longues+=("$nom complète (repli : ${bilan:-sortie $rc_cible})")
-      rm -f "$cible"; cible=""
+      rm -f "$cible" "$J/$nom-rouges.txt"; cible="" seuls=""
     fi
   elif [ -n "$long" ]; then
     longues+=("$nom complète")
   fi
   t0=$SECONDS
-  CIBLE=$cible DEPUIS=$depuis timeout --kill-after=30 "$DELAI" bash -c "$cmd" >"$log" 2>&1 </dev/null
-  rc=$?
+  # rouges d'abord (voir l'en-tête) : un rouge qui reste arrête la commande ; sinon le reste de la sélection
+  if [ -n "$seuls" ] && [ -s "$seuls" ]; then
+    nseuls=$(wc -l <"$seuls")
+    CIBLE=$seuls DEPUIS=$depuis timeout --kill-after=30 "$DELAI" bash -c "$cmd" >"$log" 2>&1 </dev/null
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      k=$(grep -aoE '^(FAILED|ERROR) [^ ]+|✗ [^ ]+\.e2e\.mjs' "$log" | sed 's/^✗ //' | sort -u | wc -l)
+      quoi_seuls="$k encore rouges sur $nseuls"
+      # délai, collecte cassée : aucun test nommé, le passage suivant retombera sur la commande complète
+      [ "$k" -eq 0 ] && quoi_seuls="rouges sans test nommé (sortie $rc) sur $nseuls"
+      forme_txt="$forme_txt ; rouges rejoués seuls : $quoi_seuls, le reste de la sélection n'a pas été joué"
+      longues[${#longues[@]}-1]+=" ; rouges rejoués seuls : $quoi_seuls, le reste de la sélection n'a pas été joué"
+    else
+      mv "$log" "$J/$nom-rouges.log"
+      grep -vxF -f "$seuls" "$cible" >"$J/$nom-reste.txt"
+      forme_txt="$forme_txt ; rouges rejoués seuls d'abord : $nseuls verts en $((SECONDS - t0)) s (\`$J/$nom-rouges.log\`), puis le reste"
+      longues[${#longues[@]}-1]+=" ; rouges rejoués seuls d'abord : $nseuls verts"
+      if [ -s "$J/$nom-reste.txt" ]; then
+        CIBLE=$J/$nom-reste.txt DEPUIS=$depuis timeout --kill-after=30 "$DELAI" bash -c "$cmd" >"$log" 2>&1 </dev/null
+        rc=$?
+      else
+        forme_txt="$forme_txt (vide : rien d'autre à jouer)"
+        cp "$J/$nom-rouges.log" "$log"
+      fi
+    fi
+  else
+    CIBLE=$cible DEPUIS=$depuis timeout --kill-after=30 "$DELAI" bash -c "$cmd" >"$log" 2>&1 </dev/null
+    rc=$?
+  fi
   d=$((SECONDS - t0))
   [ "${FORME[$nom]}" = complete ] && ENTIER[$nom]=$TETE
   if [ "$rc" -eq 0 ]; then
@@ -213,6 +276,7 @@ echo "## Partie mécanique de la fin de lot : $APP, tête $(git rev-parse --shor
 echo
 dont=""; [ "$repris" -gt 0 ] && dont=", dont $repris verte(s) au passage précédent et non rejouée(s)"
 [ "$cibles" -gt 0 ] && dont="$dont, $cibles commande(s) longue(s) en forme ciblée"
+for a in "${entetes[@]}"; do echo "$a"; echo; done
 if [ ${#rouges[@]} -eq 0 ]; then echo "Verdict : **VERT** ($n commandes$dont)."; else echo "Verdict : **ROUGE**, ${#rouges[@]} commande(s) sur $n : ${rouges[*]}."; fi
 # une ligne pour le log de chaîne du lanceur : ce qui a été joué des commandes longues
 [ ${#longues[@]} -gt 0 ] && { echo; echo "Commandes longues : $(printf '%s ; ' "${longues[@]}" | sed 's/ ; $//')"; }
