@@ -11,3 +11,9 @@ tests long  | TMPDIR=$T/tmp .venv/bin/pytest -n $W -p no:cacheprovider -q --base
 tests-cible cible-de=tests | xargs -r -d '\n' -a "$CIBLE" env TMPDIR=$T/tmp .venv/bin/pytest -n $W -p no:cacheprovider -q --basetemp $T/pt -o tmp_path_retention_policy=none
 # Vérification avant poussée (VERIF_FIN de run-lot.sh), si elle est réglée ; sortie 2 : n'a pas pu tourner.
 verif sortie2=non-joue | if [ -n "$VERIF" ]; then $VERIF "$PWD" $BASE; else exit 2; fi
+# Rejeu complet du banc de rejeu (règle « scénario de rejeu », README), seulement quand le diff du lot, ou de la
+# reprise, touche les chemins surveillés (si-diff=, à régler pour votre dépôt). La marque `rejeu` est exclue de la suite
+# ci-dessus et de la CI. Lot tiré avant l'arrivée du banc (fichier de test absent) : sortie 2, non joué avec son motif,
+# jamais rouge. Une sortie 2 de pytest lui-même (interruption, erreur de collecte) devient 1 : elle ne doit pas passer
+# pour « non joué ».
+rejeu long sortie2=non-joue si-diff=app/ingestion/*,app/sources/source_*.py | test -f tests/rejeu/test_rejeu.py || { echo "motif : banc de rejeu absent du dépôt (tests/rejeu/test_rejeu.py) : lot tiré avant son arrivée, rejeu non joué"; exit 2; }; REJEU_RAPPORT=$J/rejeu TMPDIR=$T/tmp .venv/bin/pytest -m rejeu -n 2 -p no:cacheprovider -q --basetemp $T/rejeu -o tmp_path_retention_policy=none tests/rejeu/test_rejeu.py; r=$?; [ "$r" -eq 2 ] && r=1; exit "$r"

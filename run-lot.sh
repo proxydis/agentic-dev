@@ -14,7 +14,9 @@
 #
 # Le dossier du lot contient lot.conf, etapes.txt, step-<nom>.md, card-<nn>.md, arbitrages.md,
 # common-back.md, common-front.md (et common-<suffixe de branche>.md s'il le faut).
-# Ligne d'etapes.txt :  <nom> <phase> <repo> <cartes|-> <branche> <base> [opt]
+# Ligne d'etapes.txt :  <nom> <phase> <repo> <cartes|-> <branche> <base> [opt] [rejeu]   (options dans n'importe quel ordre)
+#   opt   : une passe qui ne pousse rien est acceptée ; rejeu : carte soumise à la règle « scénario de rejeu »
+#   (README) : `impl` refuse de démarrer sans <lot>/etudes/rejeu-<carte>.md non vide, écrit en PRE.
 #   phase = PRE | A | B | C | FIN ; une étape FUSION (nom commençant par FUSION) fusionne la branche d'une voie
 #   (-vB, -vC) dans celle du lot, la résolution des conflits passant par Claude si git n'y arrive pas seul.
 #   Une étape FIN sans carte est la fin d'une application : relecture par Claude si step-<nom>.md existe, puis
@@ -149,6 +151,9 @@ REEL_DEPLOIEMENT_WORKFLOW=${REEL_DEPLOIEMENT_WORKFLOW:-$WORKFLOW_BACK}
 REEL_DEPLOIEMENT_ENTREE=${REEL_DEPLOIEMENT_ENTREE:-preuves_de_voie}
 REEL_BRANCHES_ADMISES=${REEL_BRANCHES_ADMISES:-'^feat/[^/]+-lot$'}
 REEL_SANTE=${REEL_SANTE:-/health}
+# Banc de rejeu du dépôt (règle « scénario de rejeu » : cartes marquées `rejeu` dans etapes.txt), nommé dans le prompt
+# de leurs passes.
+REJEU_BANC=${REJEU_BANC:-tests/rejeu/test_rejeu.py}
 # Dossier des preuves scriptées dans chaque dépôt (cadre de la passe de correction des preuves).
 REEL_PREUVES_DOSSIER=${REEL_PREUVES_DOSSIER:-tests/reel}
 # Rejeu final : les preuves de fin de voie ne suffisent pas pour la revue, parce que la FIN et les corrections changent
@@ -557,6 +562,14 @@ Marque \`[BLOQUANTE]\` une question que ces règles ne suffisent pas à trancher
 action de $NOM_HUMAIN) : le lot s'arrêtera pour elle. Mieux vaut une question de trop maintenant qu'une reprise de 10 h
 après la passe FIN.
 EOF
+      local marquees; marquees=$(cartes_rejeu | paste -sd, - | sed 's/,/, /g')
+      [ -n "$marquees" ] && cat <<EOF
+
+Cartes marquées \`rejeu\` dans \`etapes.txt\` : $marquees. Pour chacune, écris son scénario de rejeu dans
+\`$LOT/etudes/rejeu-<carte>.md\` : les données enregistrées à rejouer (une journée, une session, un flux), les
+événements ajoutés (décalage, panne, redémarrage), le critère qui doit passer à chaque pas, et la tête actuelle sur
+laquelle il doit rougir si la carte corrige un défaut. Sans ce fichier, \`impl\` refuse de démarrer.
+EOF
       ;;
     FIN) cat <<EOF
 Passe de fin : c'est ici, et seulement ici, que tourne la suite complète de chaque application touchée, comme
@@ -662,7 +675,9 @@ claude_passe() {
 }
 
 etape() {
-  local nom=$1 phase=$2 repo=$3 carte=$4 br=$5 base=$6 opt=${7:-}
+  local nom=$1 phase=$2 repo=$3 carte=$4 br=$5 base=$6 opt="" rejeu="" o
+  # options de fin de ligne, dans n'importe quel ordre (opt, rejeu)
+  for o in "${@:7}"; do case $o in opt) opt=opt ;; rejeu) rejeu=1 ;; esac; done
   local dir log=$LOGS/$PREFIX-$nom.log prompt=$LOGS/$PREFIX-$nom.prompt.md workers=$WORKERS_FIN common mode=$phase
   dir=$(dossier "$repo" "$phase") || { note "ÉCHEC worktree $nom"; return 1; }
   if [ "$MODE" = impl ] && [ "$phase" != FIN ]; then
@@ -681,6 +696,19 @@ etape() {
   [ -f "$LOT/common-${br##*-}.md" ] && common="$common $LOT/common-${br##*-}.md"
   { if [ -n "${FIN_RAPPORT:-}" ]; then cat "$FIN_RAPPORT"; else cat "$LOT/step-$nom.md"; fi; echo
     for c in ${carte//,/ }; do [ "$c" = "-" ] || cat "$LOT/card-$c.md"; done
+    # carte marquée rejeu : son scénario, écrit en PRE, est ce que la passe doit faire tenir
+    if [ -n "$rejeu" ] && [ -z "${FIN_RAPPORT:-}" ]; then
+      for c in ${carte//,/ }; do
+        [ -s "$LOT/etudes/rejeu-$c.md" ] || continue
+        echo; echo "## Scénario de rejeu de la carte $c (\`$LOT/etudes/rejeu-$c.md\`, écrit en PRE)"; echo
+        cat "$LOT/etudes/rejeu-$c.md"; echo
+        echo "Le scénario devient un cas du banc de rejeu du dépôt (\`$REJEU_BANC\` : donnée ou événement de plus), jamais"
+        echo "un nouveau banc à mondes écrits à la main ; aucune tolérance ajoutée sans carte nommée. Joue son seul cas (fichier"
+        echo "nommé) sur ta tête avant de pousser ; si la carte corrige un défaut, joue-le aussi sur la base, où il doit rougir,"
+        echo "à graine égale (la graine de référence du banc, s'il en a une). Note les deux résultats et les chemins des rapports"
+        echo "dans la passation. Le rejeu complet est joué en fin de lot."
+      done
+    fi
     [ -f "$LOT/arbitrages.md" ] && cat "$LOT/arbitrages.md"; echo
     for f in $common; do [ -f "$f" ] && cat "$f"; done
     # une carte = une passe : le contexte de la carte précédente de la voie n'arrive que par sa note de passation
@@ -837,6 +865,13 @@ cartes_du_lot() {
     | awk -v ph="$1" -v v="$2" '$2 ~ ph && $4 != "-" && $1 !~ /^FUSION/ && (v == 1 || $5 !~ /-v[B-Z]$/) {print $4}' \
     | tr ',' '\n' | awk 'NF && $0 != "-" && !vu[$0]++' | sort -n | paste -sd, -
 }
+# Cartes des lignes d'etapes.txt marquées `rejeu` (règle « scénario de rejeu ») : « <carte> <étape> », une par ligne ;
+# « - <étape> » pour une étape marquée sans carte.
+cartes_rejeu_etapes() {
+  grep -vE '^[[:space:]]*(#|$)' "$ETAPES" \
+    | awk '{for (i = 7; i <= NF; i++) if ($i == "rejeu") {n = split($4, c, ","); for (k = 1; k <= n; k++) print c[k], $1; break}}'
+}
+cartes_rejeu() { cartes_rejeu_etapes | awk '$1 != "-" && !vu[$1]++ {print $1}'; }
 lot_a_cote() { grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk -v r="$1" '$2 ~ /^(A|B|C|FIN)$/ && $3 == r && $1 !~ /^FUSION/ {f = 1} END {exit !f}'; }
 branche_du_lot() { grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk -v r="$1" '$2 ~ /^(A|B|C|FIN)$/ && $3 == r && $1 !~ /^FUSION/ && $5 !~ /-v[B-Z]$/ {print $5; exit}'; }
 # Commit que sert le back visé, lu sur sa route de santé (publique, aucun secret) ; vide s'il est illisible.
@@ -1136,6 +1171,15 @@ case $MODE in
     # d'un ancien prompt ferait attendre une passe sur des runs en pause.
     vieux=$(grep -nHE 'gh pr (close|reopen)|close/reopen|gh run rerun|suis la CI' "$LOT"/common-*.md "$LOT"/step-*.md 2>/dev/null | head -n 5)
     [ -n "$vieux" ] && { note "ABANDON : consignes de CI dans les prompts du lot (la CI ne tourne qu'en fin de lot, voir README) : $(echo "$vieux" | sed "s#$LOT/##" | cut -c1-140 | tr '\n' ' ')"; exit 1; }
+    # Scénario de rejeu : une carte marquée `rejeu` n'entre pas en développement sans son scénario, écrit en PRE dans
+    # <lot>/etudes/rejeu-<carte>.md ; la revue vérifie qu'il existait avant le premier commit de la carte, ce que cette
+    # garde rend sûr. Sur un lot réel, des défauts de traitement en continu ne se voyaient en réel qu'au bout de 4 à 12 h
+    # d'observation, au prix de trois reprises.
+    sans_scenario=$(cartes_rejeu_etapes | while read -r c nom; do
+                      if [ "$c" = - ]; then echo "étape $nom (marquée rejeu sans carte)"
+                      elif [ ! -s "$LOT/etudes/rejeu-$c.md" ]; then echo "carte $c (étape $nom)"; fi
+                    done | paste -sd';' - | sed 's/;/ ; /g')
+    [ -n "$sans_scenario" ] && { note "ABANDON : scénario de rejeu absent : $sans_scenario ; attendu : $LOT/etudes/rejeu-<carte>.md non vide, écrit en PRE (README, « Scénario de rejeu »)"; exit 1; }
     rm -f "$LOT/.ci-fin"  # laissée par un lanceur mort pendant son étape CI
     noter_departs
     for c in $(grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk '$2 ~ /^[ABC]$/ && $4 != "-" {print $4}' | tr ',' ' '); do

@@ -6,8 +6,9 @@
 # diff, puis deux reprises avec script : commandes longues en forme ciblée, puis MECA_CIBLE=0 (retour arrière), l'étape
 # CI face à des runs rouges scénarisés (test instable relancé une fois), enfin les preuves en réel de fin de voie
 # (vertes, rouges puis corrigées, non jouées, reportées après la FIN, désactivées, lot sans étape back), et leur rejeu
-# final après la CI (vert, rouge, sauté sur CI rouge, reporté puis joué par run-reel.sh --deployer).
-# Durée : quatre minutes et demie environ (chaque étape CI du premier lot attend 60 s avant de lire un verdict).
+# final après la CI (vert, rouge, sauté sur CI rouge, reporté puis joué par run-reel.sh --deployer) ; enfin la garde
+# du scénario de rejeu (carte marquée `rejeu` dans etapes.txt).
+# Durée : cinq minutes et demie environ (chaque étape CI du premier lot attend 60 s avant de lire un verdict).
 #   bash tests/essai-run-lot.sh      (sortie 0 = tout passe)
 #   RUN_LOT_ESSAI=/chemin/run-lot.sh bash tests/essai-run-lot.sh    essaie une copie d'atelier avant de l'installer
 set -uo pipefail
@@ -448,6 +449,34 @@ verifier '[ $rc -eq 0 ] && [ "$(deploiements)" -eq $((D0 + 1)) ] && grep -qx "la
 verifier '[ "$(tail -n 1 "$CR" | cut -d" " -f2-)" = "REEL : dossier pour cycle-lot passe --reel : $T/logs/essai-10020-reel/final" ] && grep -q "REEL : dossier pour cycle-lot passe --reel : $T/logs/essai-10020-reel/final" "$T/lot-20/logs/reel-chain.log" && [ -s "$T/logs/essai-10020-reel/final/back/rapport.json" ]' \
   "même dossier et même ligne stable qu'en fin d'impl (log de run-lot et de run-reel)"
 verifier 'grep -q "^## Preuves en réel : back" "$T/preuves-20.md" && grep -q "^## Preuves en réel : front" "$T/preuves-20.md"' "rapports ajoutés au fichier des preuves"
+
+# ---------------------------------------------------------------- scénario de rejeu
+echo "21. cartes marquées rejeu : PRE les nomme, impl refusé sans scénario (absent, vide), lancé avec ; « rejeu opt »"
+d=$T/lot-21; mkdir -p "$d/etudes"
+sed 's/PREFIX=essai-100/PREFIX=essai-10021/' "$T/lot/lot.conf" >"$d/lot.conf"
+printf 'P21 PRE back - etude/1.0.0 release/1.0.0\nA21 A back 1 feat/1.0.0-lot release/1.0.0 rejeu\nB21 B front 2 feat/1.0.0-opt release/1.0.0 rejeu opt\nFINB FIN back - feat/1.0.0-lot release/1.0.0\n' >"$d/etapes.txt"
+echo "Étape P21 : mesure." >"$d/step-P21.md"
+echo "Étape A21 : ajoute le fichier A21.txt. Base : release/1.0.0." >"$d/step-A21.md"
+echo "Étape B21 : vérifie seulement, rien à pousser." >"$d/step-B21.md"
+cp "$T/lot/card-1.md" "$T/lot/card-2.md" "$T/lot/common-back.md" "$T/lot/common-front.md" "$d/"
+echo 'ok | true' >"$d/fin-mecanique-back.txt"
+C=$T/logs/essai-10021-impl-chain.log
+bash "$T/run-lot.sh" "$d" pre >/dev/null 2>&1
+verifier 'grep -qF "Cartes marquées \`rejeu\` dans \`etapes.txt\` : 1, 2. Pour chacune, écris son scénario de rejeu dans" "$T/logs/essai-10021-P21.prompt.md" && grep -qF "$d/etudes/rejeu-<carte>.md" "$T/logs/essai-10021-P21.prompt.md"' \
+  "cadre de la passe PRE : cartes marquées nommées, chemin du scénario"
+echo "Session enregistrée n° 1, source B décalée de 3 h 48 ; doit rougir sur la tête actuelle." >"$d/etudes/rejeu-1.md"
+CI_PAS_S=1 bash "$T/run-lot.sh" "$d" impl >/dev/null 2>&1; rc=$?
+verifier '[ $rc -ne 0 ] && grep -qF "ABANDON : scénario de rejeu absent : carte 2 (étape B21) ; attendu : $d/etudes/rejeu-<carte>.md non vide, écrit en PRE" "$C" && ! grep -q "carte 1 (étape" "$C" && ! grep -q "=== étape A21" "$C"' \
+  "scénario de la carte 2 absent : impl refusé, la carte nommée, aucune étape lancée"
+: >"$d/etudes/rejeu-2.md"
+CI_PAS_S=1 bash "$T/run-lot.sh" "$d" impl >/dev/null 2>&1; rc=$?
+verifier '[ $rc -ne 0 ] && [ "$(grep -c "ABANDON : scénario de rejeu absent : carte 2 (étape B21)" "$C")" -eq 2 ]' "scénario vide : refusé aussi"
+echo "Session enregistrée n° 2, flux figé pendant 30 min." >"$d/etudes/rejeu-2.md"
+CI_PAS_S=1 bash "$T/run-lot.sh" "$d" impl >/dev/null 2>&1; rc=$?
+verifier '[ $rc -eq 0 ] && grep -q "OK étape A21 : back feat/1.0.0-lot poussée" "$C" && grep -q "OK étape B21 : rien à pousser sur front" "$C" && ! grep -q "ÉCHEC étape B21" "$C"' \
+  "scénarios présents : impl lancé ; « rejeu opt » : l'option opt tient (rien à pousser accepté)"
+verifier 'grep -qF "## Scénario de rejeu de la carte 1 (\`$d/etudes/rejeu-1.md\`, écrit en PRE)" "$T/logs/essai-10021-A21.prompt.md" && grep -q "source B décalée" "$T/logs/essai-10021-A21.prompt.md" && grep -q "cas du banc de rejeu du dépôt (.tests/rejeu/test_rejeu.py" "$T/logs/essai-10021-A21.prompt.md" && ! grep -q "Scénario de rejeu" "$T/logs/essai-10021-FINB.prompt.md" 2>/dev/null' \
+  "prompt de la carte : son scénario et la consigne (cas du banc de rejeu)"
 
 echo
 if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; tail -n 15 "${CHAINE_R2:-/dev/null}" 2>/dev/null; tail -n 30 "${CHAINE_CI:-/dev/null}" 2>/dev/null; fi

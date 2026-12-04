@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Essai du passage allégé de fin-mecanique.sh (MECA_ALLEGE=1) et de la forme ciblée des commandes longues (reprise,
 # rouge puis ciblé, sélection vide, repli hors reprise, sélection réduite en reprise, rouges d'abord,
-# MECA_REPRISE_COMPLETE=1, MECA_CIBLE=0), sans réseau : des dépôts git locaux, des listes de commandes
-# qui comptent leurs passages.   bash tests/essai-fin-mecanique.sh      (sortie 0 = tout passe ; quelques secondes)
+# MECA_REPRISE_COMPLETE=1, MECA_CIBLE=0), sortie2=attente, si-diff= et la commande rejeu de la liste du back, sans
+# réseau : des dépôts git locaux, des listes de commandes qui comptent leurs passages.   bash tests/essai-fin-mecanique.sh      (sortie 0 = tout passe ; quelques secondes)
 set -uo pipefail
 ICI=$(cd "$(dirname "$0")" && pwd)
 M=$(dirname "$ICI")/fin-mecanique.sh
@@ -189,6 +189,78 @@ reel apres=deploiement sortie2=attente | echo joue >>$T/reel-joue
 EOF
 mr 3 >"$T/rr3.md"; rc=$?
 verifier '[ $rc -eq 0 ] && [ -s "$T/reel-joue" ] && grep -qF "Verdict : **VERT** (2 commandes)" "$T/rr3.md"' "tout passe : sortie 0, la dépendante est jouée"
+
+# ---------------------------------------------------------------- si-diff= (règle « scénario de rejeu »)
+# Dépôt miniature avec une base origin/rel : la commande `rejeu` compte ses lancements dans rejeu-joue.
+S=$T/s
+gs() { git -C "$S" -c user.name=e -c user.email=e@e.test "$@"; }
+mkdir -p "$S/app/ingestion" "$S/app/sources" "$S/app/autre" "$S/tests/rejeu"
+git init -q "$S"
+echo 'X = 1' >"$S/app/autre/x.py"; echo 'I = 1' >"$S/app/ingestion/flux.py"
+gs add -A && gs commit -qm base && gs update-ref refs/remotes/origin/rel HEAD
+ecrit() { echo "$2" >>"$S/$1"; gs add -A && gs commit -qm "$1"; }  # <fichier> <ligne> : un commit
+cat >"$T/liste-s.txt" <<EOF
+lint | true
+rejeu long si-diff=app/ingestion/flux.py,app/sources/source_*.py | echo joue >>$T/rejeu-joue
+EOF
+ms() { MECA_DISQUE_MIO=1 MECA_TMP="$T/tmp" bash "$M" back "$S" "${BASE_S:-origin/rel}" "$T/js$1" "$T/liste-s.txt"; }
+joues() { { wc -l <"$T/rejeu-joue"; } 2>/dev/null || echo 0; }
+
+echo "16. si-diff : sauté (sans objet), joué, passage allégé, reprise, diff illisible"
+ecrit app/autre/x.py 'X = 2'
+ms 1 >"$T/s1.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ "$(joues)" -eq 0 ] && grep -qF "sans objet **rejeu** : aucun fichier du diff \`origin/rel...HEAD\` ne répond à" "$T/s1.md" && grep -qF "Verdict : **VERT** (2 commandes" "$T/s1.md"' \
+  "diff du lot hors des chemins : rien n'est lancé, compte verte"
+verifier 'grep -q "^Commandes longues : rejeu sans objet$" "$T/s1.md" && grep -q "^rejeu	ok	[0-9a-f]*	sans-objet	" "$T/js1/etat.tsv"' \
+  "ligne des commandes longues et etat.tsv (forme sans-objet)"
+mkdir -p "$S/app/ingestion" "$S/app/sources"; ecrit app/sources/source_a.py 'A = 1'
+ms 2 >"$T/s2.md"
+verifier '[ "$(joues)" -eq 1 ] && grep -qF "ok      **rejeu** (" "$T/s2.md" && grep -qF "jouée : le diff \`origin/rel...HEAD\` touche \`app/sources/source_a.py\`" "$T/s2.md"' \
+  "diff qui touche source_*.py (motif) : jouée, le fichier qui déclenche est nommé"
+MECA_ALLEGE=1 ms 1 >"$T/s3.md"
+verifier '[ "$(joues)" -eq 2 ] && ! grep -qF "repris  **rejeu**" "$T/s3.md"' "allégé après un passage « sans objet » : jouée, jamais reprise"
+ecrit app/autre/x.py 'X = 3'
+MECA_ALLEGE=1 ms 2 >"$T/s4.md"
+verifier '[ "$(joues)" -eq 2 ] && grep -qF "repris  **rejeu**" "$T/s4.md" && grep -qF "la correction ne touche pas \`app/ingestion" "$T/s4.md" && ! grep -q "repris.*CI de fin de lot" "$T/s4.md"' \
+  "allégé, correction hors des chemins : verte reprise, pas rejouée (sans promettre la CI)"
+ecrit app/ingestion/flux.py 'I = 2'
+MECA_ALLEGE=1 ms 2 >"$T/s5.md"
+verifier '[ "$(joues)" -eq 3 ] && ! grep -qF "repris  **rejeu**" "$T/s5.md"' "allégé, correction qui touche flux.py : rejouée"
+DEPART_S=$(gs rev-parse HEAD); ecrit app/autre/x.py 'X = 4'
+MECA_REPRISE=$DEPART_S ms 6 >"$T/s6.md"
+verifier '[ "$(joues)" -eq 3 ] && grep -qF "sans objet **rejeu** : aucun fichier du diff \`$DEPART_S..HEAD\`" "$T/s6.md"' \
+  "reprise : diff de la reprise seul (hors des chemins), sans objet même si le lot les touche"
+ecrit app/ingestion/flux.py 'I = 3'
+MECA_REPRISE=$DEPART_S ms 7 >"$T/s7.md"
+verifier '[ "$(joues)" -eq 4 ] && grep -qF "touche \`app/ingestion/flux.py\`" "$T/s7.md"' "reprise qui touche flux.py : jouée"
+BASE_S=origin/inconnue ms 8 >"$T/s8.md"
+verifier '[ "$(joues)" -eq 5 ] && grep -qF "jouée par prudence : diff \`origin/inconnue...HEAD\` illisible" "$T/s8.md"' "diff illisible : jouée par prudence"
+
+echo "17. commande rejeu de fin-mecanique-back.txt : banc absent non joué, pytest vert, sortie 2 de pytest rouge, sans objet"
+grep '^rejeu ' "$(dirname "$ICI")/fin-mecanique-back.txt" >"$T/liste-rejeu.txt"
+mkdir -p "$S/.venv/bin"
+cat >"$S/.venv/bin/pytest" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >$T/pytest-args; echo "\$REJEU_RAPPORT" >$T/pytest-rapport
+exit \${PYTEST_RC:-0}
+EOF
+chmod +x "$S/.venv/bin/pytest"
+mrj() { MECA_DISQUE_MIO=1 MECA_TMP="$T/tmp" bash "$M" back "$S" origin/rel "$T/jrj$1" "$T/liste-rejeu.txt"; }
+verifier '[ "$(wc -l <"$T/liste-rejeu.txt")" -eq 1 ] && grep -q "^rejeu long sortie2=non-joue si-diff=" "$T/liste-rejeu.txt"' "une ligne rejeu, long, sortie2=non-joue, si-diff"
+mrj 1 >"$T/rj1.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ ! -e "$T/pytest-args" ] && grep -qF "non joué **rejeu** (" "$T/rj1.md" && grep -qF "motif : motif : banc de rejeu absent du dépôt (tests/rejeu/test_rejeu.py) : lot tiré avant son arrivée" "$T/rj1.md"' \
+  "banc absent (lot tiré avant son arrivée) : non joué avec son motif, jamais rouge"
+echo 'def test_x(): pass' >"$S/tests/rejeu/test_rejeu.py"
+mrj 2 >"$T/rj2.md"; rc=$?
+verifier '[ $rc -eq 0 ] && grep -q -- "-m rejeu -n 2 .*tests/rejeu/test_rejeu.py" "$T/pytest-args" && [ "$(cat "$T/pytest-rapport")" = "$T/jrj2/rejeu" ] && grep -qF "ok      **rejeu**" "$T/rj2.md"' \
+  "banc présent : pytest -m rejeu -n 2 sur le banc de rejeu, rapport dans \$J/rejeu"
+PYTEST_RC=2 mrj 3 >"$T/rj3.md"; rc=$?
+verifier '[ $rc -eq 1 ] && grep -qF "ROUGE   **rejeu** (" "$T/rj3.md"' "sortie 2 de pytest (collecte, interruption) : rouge, pas « non joué »"
+PYTEST_RC=1 mrj 4 >"$T/rj4.md"; rc=$?
+verifier '[ $rc -eq 1 ] && grep -qF "ROUGE   **rejeu** (" "$T/rj4.md"' "cas rouge : rouge"
+rm -f "$T/pytest-args"
+MECA_REPRISE=$(gs rev-parse HEAD) mrj 5 >"$T/rj5.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ ! -e "$T/pytest-args" ] && grep -qF "sans objet **rejeu**" "$T/rj5.md"' "reprise sans fichier surveillé touché : sans objet, pytest pas lancé"
 
 echo
 [ "$ECHECS" -eq 0 ] && echo "TOUT PASSE" || echo "$ECHECS ÉCHEC(S)"

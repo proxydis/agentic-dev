@@ -8,7 +8,7 @@
 # Liste des commandes : fin-mecanique-<app>.txt à côté de ce script (exemples fournis : un back Python, un front
 # Node), ou celle donnée en 5e argument (run-lot.sh passe <lot>/fin-mecanique-<app>.txt s'il existe). Une ligne par
 # commande, jouées dans l'ordre, dans le dépôt ; lignes vides et lignes en # ignorées, ligne sans « | » ignorée :
-#   <nom> [apres=<nom>[,<nom>…]] [sortie2=non-joue|attente] | <commande shell>
+#   <nom> [apres=<nom>[,<nom>…]] [sortie2=non-joue|attente] [long] [si-diff=<chemin>[,<chemin>…]] | <commande shell>
 #   apres=<nom>        sautée si la commande <nom> (ou l'une d'elles) est rouge, sautée ou non jouée (e2e après build)
 #   sortie2=non-joue   une sortie 2 veut dire « n'a pas pu tourner », pas rouge, et compte verte : la CI de fin de lot
 #                      jugera (vérification qui dépend d'un service)
@@ -19,6 +19,13 @@
 #                      dans un sens ni dans l'autre ; jamais de passe de correction pour eux.
 #   long               commande longue (suite complète, e2e) : avec MECA_ALLEGE=1, elle n'est pas rejouée si elle était
 #                      verte au passage précédent, sur une tête ancêtre de la tête actuelle
+#   si-diff=<chemins>  jouée seulement si un fichier du diff du lot (`git diff --name-only $BASE...HEAD`) ou, en reprise,
+#                      de la reprise (`$MECA_REPRISE..HEAD`) répond à l'un des chemins, séparés par des virgules, sans
+#                      espace (motifs du shell : `*` passe aussi les `/`) ; sinon elle n'est pas lancée et compte verte,
+#                      « sans objet ». Diff illisible (base inconnue) : jouée, par prudence. Avec MECA_ALLEGE=1, une
+#                      commande `long` verte au passage précédent est rejouée quand même si la correction touche ces
+#                      chemins (`git diff <tête de ce passage>..HEAD`) ou si elle y était « sans objet ». Pour un banc
+#                      long (rejeu complet, règle « scénario de rejeu ») qui n'a d'objet que si le lot touche ces chemins.
 #   cible-de=<nom> [selection=<back|front-unit|front-e2e>]
 #                      forme ciblée de la commande longue <nom>, sur la ligne qui suit (ou n'importe où dans la
 #                      liste) : jamais jouée pour elle-même, seulement à la place de <nom>, sur la liste de tests du
@@ -117,6 +124,20 @@ CIBLE_TESTS=${CIBLE_TESTS:-$HERE/cible-tests.py}
 REDUIRE=""; [ -n "$REPRISE" ] && [ "${MECA_REPRISE_COMPLETE:-}" != 1 ] && REDUIRE=1  # sélection réduite en reprise
 declare -A ETAT=() SHA=() AVANT=() AVANT_SHA=() AVANT_FORME=() AVANT_ENTIER=() FORME=() ENTIER=()
 declare -A CIBLE_CMD=() CIBLE_SEL=() MOTIF=() SAUTE_ATTENTE=()
+# Le diff touche-t-il l'un des chemins ? <plage git diff> <chemins séparés par des virgules>. 0 oui (le premier fichier
+# qui répond sur la sortie), 1 non, 2 diff illisible.
+diff_touche() {
+  local f m fichiers motifs
+  fichiers=$(git diff --name-only "$1" -- 2>/dev/null) || return 2
+  IFS=',' read -ra motifs <<<"$2"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    # shellcheck disable=SC2053
+    for m in "${motifs[@]}"; do [ -n "$m" ] && [[ $f == $m ]] && { echo "$f"; return 0; }; done
+  done <<<"$fichiers"
+  return 1
+}
+SI_DIFF_PLAGE="$BASE...HEAD"; [ -n "${MECA_REPRISE:-}" ] && SI_DIFF_PLAGE="$MECA_REPRISE..HEAD"
 # Motif d'une commande `sortie2=attente` qui n'a pas pu tourner : la première ligne de son journal (contrat des lanceurs
 # de preuves), sinon la dernière ligne qui nomme un motif (un lanceur qui écrit ses lectures d'abord écrit son motif en
 # dernier), coupée à 300 caractères.
@@ -150,11 +171,11 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   tete=${ligne%%|*}; cmd=${ligne#*|}; cmd=${cmd# }
   [ "$tete" = "$ligne" ] && continue  # pas de « | » : ligne ignorée
   read -r nom opts <<<"$tete"
-  apres=""; sortie2=""; long=""; compagne=""
+  apres=""; sortie2=""; long=""; compagne=""; sidiff=""; sd_txt=""
   for o in $opts; do
     case $o in
       apres=*) apres=${o#apres=} ;; sortie2=non-joue) sortie2=1 ;; sortie2=attente) sortie2=attente ;;
-      long) long=1 ;; cible-de=*) compagne=1 ;;
+      long) long=1 ;; cible-de=*) compagne=1 ;; si-diff=*) sidiff=${o#si-diff=} ;;
     esac
   done
   [ -n "$compagne" ] && continue  # forme ciblée : jouée seulement à la place de sa commande longue
@@ -176,10 +197,27 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
     [ -n "$long" ] && longues+=("$nom sautée")
     continue
   fi
+  # si-diff : sans objet quand le diff du lot (ou de la reprise) ne touche aucun des chemins ; vu avant le passage
+  # allégé, parce qu'une correction a pu toucher ces chemins depuis
+  if [ -n "$sidiff" ]; then
+    touche=$(diff_touche "$SI_DIFF_PLAGE" "$sidiff"); rc_sd=$?
+    if [ "$rc_sd" -eq 1 ]; then
+      ETAT[$nom]=ok; FORME[$nom]=sans-objet
+      lignes+=("- sans objet **$nom** : aucun fichier du diff \`$SI_DIFF_PLAGE\` ne répond à \`$sidiff\` (rien n'est lancé, compte verte)")
+      [ -n "$long" ] && longues+=("$nom sans objet")
+      continue
+    elif [ "$rc_sd" -eq 0 ]; then sd_txt="jouée : le diff \`$SI_DIFF_PLAGE\` touche \`$touche\`"
+    else sd_txt="jouée par prudence : diff \`$SI_DIFF_PLAGE\` illisible"; fi
+  fi
   if [ -n "$long" ] && [ "${MECA_ALLEGE:-}" = 1 ] && [ "${AVANT[$nom]:-}" = ok ] && [ -n "${AVANT_SHA[$nom]:-}" ] \
-     && git merge-base --is-ancestor "${AVANT_SHA[$nom]}" HEAD 2>/dev/null; then
+     && git merge-base --is-ancestor "${AVANT_SHA[$nom]}" HEAD 2>/dev/null \
+     && { [ -z "$sidiff" ] || { [ "${AVANT_FORME[$nom]:-}" != sans-objet ] && ! diff_touche "${AVANT_SHA[$nom]}..HEAD" "$sidiff" >/dev/null; }; }; then
     ETAT[$nom]=ok; SHA[$nom]=${AVANT_SHA[$nom]}; FORME[$nom]=${AVANT_FORME[$nom]:-complete}; repris=$((repris + 1))
-    lignes+=("- repris  **$nom** : vert au passage précédent (tête ${AVANT_SHA[$nom]:0:8}), pas rejoué : la correction ne visait que du rouge, la CI de fin de lot le rejoue")
+    if [ -n "$sidiff" ]; then  # la CI ne joue pas ces commandes (banc hors CI) : seule la condition de chemins les rejoue
+      lignes+=("- repris  **$nom** : vert au passage précédent (tête ${AVANT_SHA[$nom]:0:8}), pas rejoué : la correction ne touche pas \`$sidiff\`")
+    else
+      lignes+=("- repris  **$nom** : vert au passage précédent (tête ${AVANT_SHA[$nom]:0:8}), pas rejoué : la correction ne visait que du rouge, la CI de fin de lot le rejoue")
+    fi
     longues+=("$nom non rejouée (verte au passage précédent)")
     [ "${FORME[$nom]}" = ciblee ] && [ -z "$REPRISE" ] \
       && avertis+=("\`$nom\` n'a été vue verte que dans sa forme ciblée (passage précédent) ; son dernier passage complet (tête ${ENTIER[$nom]:0:8}) était rouge. La suite complète n'est revue verte que par la CI de fin de lot.")
@@ -246,6 +284,7 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   elif [ -n "$long" ]; then
     longues+=("$nom complète")
   fi
+  [ -n "$sd_txt" ] && forme_txt="$sd_txt${forme_txt:+ ; $forme_txt}"
   t0=$SECONDS
   # rouges d'abord (voir l'en-tête) : un rouge qui reste arrête la commande ; sinon le reste de la sélection
   if [ -n "$seuls" ] && [ -s "$seuls" ]; then
@@ -290,7 +329,13 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
     lignes+=("- NON JOUÉ **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner ; motif : ${MOTIF[$nom]:-non écrit au journal}) : \`$cmd\`, journal \`$log\`")
   elif [ "$rc" -eq 2 ] && [ -n "$sortie2" ]; then
     ETAT[$nom]=ok
-    lignes+=("- non joué **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner, la CI de fin de lot jugera) : \`$cmd\`, journal \`$log\`")
+    # un motif écrit au journal (banc absent du dépôt, par exemple) dit pourquoi ; sinon, c'est la CI qui jugera
+    m=$(motif_du_journal "$log")
+    if [ -n "$m" ]; then
+      lignes+=("- non joué **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner ; motif : $m) : \`$cmd\`, journal \`$log\`")
+    else
+      lignes+=("- non joué **$nom** (${d} s, sortie 2 : la commande n'a pas pu tourner, la CI de fin de lot jugera) : \`$cmd\`, journal \`$log\`")
+    fi
   else
     ETAT[$nom]=rouge
     motif="sortie $rc"; [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] && motif="arrêtée au délai de $DELAI s"

@@ -66,11 +66,38 @@ Une preuve qui ne prouve pas son critère est un point de revue de la carte : le
 donc BLOQUANT s'il dépend d'un service externe. Nomme la famille (« preuve qui ne prouve pas son critère ») et les
 autres preuves du lot qui ont la même faiblesse.
 
+## Scénario de rejeu (cartes marquées `rejeu`)
+
+Une carte qui touche une partie du code jugée sur la durée (ingestion de données, traitement en flux, ordonnancement :
+les chemins surveillés par la commande `rejeu` de la liste de fin de lot) arrive avec son scénario de rejeu,
+`<lot>/etudes/rejeu-<carte>.md`, devenu un cas du banc de rejeu du dépôt. Une carte qui touche ces chemins sans être
+marquée `rejeu` dans `etapes.txt` est déjà un point de revue (`git diff --name-only`). Pour chaque carte marquée, trois
+vérifications :
+
+- **Le scénario existait avant le premier commit de la carte** : le prompt de la passe de la carte
+  (`<LOGS>/<PREFIX>-<étape>.prompt.md`, écrit avant la passe) contient la section « Scénario de rejeu de la carte N »,
+  et elle est identique au fichier `etudes/rejeu-<carte>.md` d'aujourd'hui (ou ses changements sont motivés dans la
+  passation : un événement ajouté, jamais un critère relâché). `impl` refuse de démarrer sans ce fichier ; un scénario
+  réécrit ensuite, d'après le code, ne prouve rien : il décrit ce que le code fait, pas ce que la carte exige.
+- **Le rejeu est rouge sur la base et vert sur la tête**, quand la carte corrige un défaut : les deux rapports sont
+  joints au lot, celui de la base nomme la tête et le cas du scénario, et le rejeu complet de la fin de lot (commande
+  `rejeu` du rapport de la partie mécanique) est vert sur la tête revue, pas « sans objet » ni « non joué ». Un rejeu
+  vert des deux côtés ne prouve pas la correction. Les deux se jouent à graine égale, sur la graine de référence du
+  banc quand il en a une.
+- **Aucune tolérance ajoutée sans carte nommée** : dans le diff des tolérances du banc de rejeu, chaque tolérance
+  nouvelle nomme sa carte et sa date ; une tolérance élargie (fenêtre, durée, périmètre) se juge comme une nouvelle.
+  Une tolérance se retire avec la carte qui corrige son défaut, elle ne s'ajoute jamais pour faire passer.
+
+Un manquement à l'une des trois laisse le critère de la carte sans preuve : BLOQUANT (une seule fenêtre observée en
+réel ne suffit que parce que le rejeu juge la durée entière). Nomme la famille et les autres cartes marquées du lot qui
+ont le même manque.
+
 ## Classement des points
 
 - **BLOQUANT** : enfreint une règle du projet, régression, carte non faite, critère d'acceptation non tenu ou sans
   preuve en réel quand il dépend d'un service externe (une preuve scriptée qui ne prouve pas son critère compte comme
-  absente), test absent sur une correction.
+  absente), test absent sur une correction, carte marquée `rejeu` qui manque l'une des trois vérifications du scénario
+  de rejeu.
 - **NON BLOQUANT** : défaut réel, sans risque pour l'utilisateur ni perte d'information (libellé, cohérence, test du
   cas voisin manquant, lisibilité).
 - **HORS PÉRIMÈTRE** : idée ou défaut ancien que le lot n'a pas touché. Il devient une carte de la version suivante et
