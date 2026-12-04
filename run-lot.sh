@@ -156,6 +156,11 @@ REEL_BACK_URL=${REEL_BACK_URL:-}
 REEL_FRONT_URL=${REEL_FRONT_URL:-}
 # le chemin seul : le fichier d'accès n'est lu que par les lanceurs des dépôts, jamais ici ni par une passe Claude
 REEL_ACCES=${REEL_ACCES:-${XDG_CONFIG_HOME:-$HOME/.config}/run-lot/reel-acces.env}
+# Variables de lot.conf exportées aux lanceurs des preuves (comptes de test : des adresses, pas des secrets ; un lanceur
+# qui les lit dans son environnement). Sans elles, un lanceur sort « non joué, prealable/acces » : sur un lot réel, la
+# plupart des preuves du back sont restées non jouées pour cette seule raison.
+REEL_EXPORTS=${REEL_EXPORTS:-REEL_COMPTE_A REEL_COMPTE_B}
+for v in $REEL_EXPORTS; do [ -n "${!v:-}" ] && export "${v?}"; done
 MAX_TOURS_REEL=${MAX_TOURS_REEL:-2}
 REEL_MOTEUR=${REEL_MOTEUR:-$HERE/fin-mecanique.sh}
 REEL_DISQUE_MIO=${REEL_DISQUE_MIO:-1024}  # les preuves n'ont pas besoin du disque de la suite complète

@@ -108,6 +108,9 @@ elif [ ${#LISTE[@]} -gt 0 ]; then
   REEL_BACK_URL=$(conf REEL_BACK_URL); REEL_FRONT_URL=$(conf REEL_FRONT_URL)
   REEL_CIBLE=$(conf REEL_CIBLE); REEL_CIBLE=${REEL_CIBLE:-preprod}
   REEL_ACCES=$(conf REEL_ACCES); REEL_ACCES=${REEL_ACCES:-${XDG_CONFIG_HOME:-$HOME/.config}/run-lot/reel-acces.env}
+  # variables de lot.conf exportées aux lanceurs (comptes de test ; motif : run-lot.sh, REEL_EXPORTS)
+  exports=$(conf REEL_EXPORTS); exports=${exports:-REEL_COMPTE_A REEL_COMPTE_B}
+  for v in $exports; do x=$(conf "$v"); [ -n "$x" ] && export "$v=$x"; done
   if [ -n "${REEL_CARTES+x}" ]; then cartes=$REEL_CARTES
   elif [ -f "$DOSSIER/etapes.txt" ]; then
     cartes=$(grep -vE '^[[:space:]]*(#|$)' "$DOSSIER/etapes.txt" | awk '$2 ~ /^(A|B|C|FIN)$/ && $4 != "-" && $1 !~ /^FUSION/ {print $4}' \
