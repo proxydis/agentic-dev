@@ -112,9 +112,12 @@ NOM_REV=${NOM_REV:-"le relecteur"}
 NOM_HUMAIN=${NOM_HUMAIN:-"l'humain"}
 TITRE_DECISIONS=${TITRE_DECISIONS:-"Décisions de l'agent"}
 TITRE_REPONSES=${TITRE_REPONSES:-"Réponses de l'humain"}
-E2E_PORT_A=${E2E_PORT_A:-3123}
-E2E_PORT_B=${E2E_PORT_B:-3124}
-E2E_PORT_C=${E2E_PORT_C:-3125}
+# Ports des e2e : voies A, B, C (et files de la FIN, dans le même ordre) sur E2E_PORT_A, _B, _C, par défaut
+# E2E_PORT_BASE, +1, +2 (les essais tirent une autre base, pour ne pas tenir les ports des lots réels de la machine).
+E2E_PORT_BASE=${E2E_PORT_BASE:-3123}
+E2E_PORT_A=${E2E_PORT_A:-$E2E_PORT_BASE}
+E2E_PORT_B=${E2E_PORT_B:-$((E2E_PORT_BASE + 1))}
+E2E_PORT_C=${E2E_PORT_C:-$((E2E_PORT_BASE + 2))}
 # Attente avant de rejouer une passe qui a échoué en moins de 10 min (panne de quota, réseau…).
 ATTENTE_ECHEC_S=${ATTENTE_ECHEC_S:-1200}
 # Test instable en CI de fin de lot. Sur un lot réel, près d'un tiers des CI de PR ont rougi, plusieurs à cause de tests
@@ -749,18 +752,65 @@ etape() {
   return 1
 }
 
-# Partie mécanique de la fin d'une application, jouée par $MECA sans Claude : les commandes de
-# fin-mecanique-<app>.txt (suite complète, lint, typage, build, e2e, audit…), puis l'état de la PR face à la release. Le rapport va dans <rapport>.
-# Retour : 0 vert, 1 rouge, 2 ni créneau ni mémoire, 3 n'a pas pu tourner (préparation, script).
+# Une partie mécanique à la fois sur la machine, tous lots et agents confondus, et jamais pendant un job de CI d'un
+# runner auto-hébergé de la machine. Motif : sur une machine partagée, deux lots ont joué leur partie mécanique en même
+# temps (suite du back à 4 workers d'un côté, e2e du front de l'autre) ; un e2e vert seul 40 min plus tôt a rougi au
+# dernier passage permis, lot arrêté avant la CI. Le verrou du lot (<LOGS>/<PREFIX>-meca.lock) ne vaut que dans un lot. Ordre des
+# verrous : celui du lot, slots/meca.lock (machine), slots/ci-locale.lock (celui que prend le hook de début de job
+# ci-runner/debut-job.sh, même ordre : CI locale puis créneau), puis le créneau. Les marques slots/meca.qui et slots/ci-locale.qui (« <pid> <début>
+# partie-mecanique <PREFIX> <étape> ») nomment le détenteur : le hook de début de job reconnaît ainsi une partie
+# mécanique vivante et l'attend comme un job de CI, au lieu de refuser au bout de 40 min. Rend 1 après
+# MECA_MACHINE_ATTENTE_S (6 h) sans les deux verrous, comme prendre_creneau.
+MECA_MACHINE_ATTENTE_S=${MECA_MACHINE_ATTENTE_S:-21600}
+MECA_MACHINE_PAS_S=${MECA_MACHINE_PAS_S:-10}
+FD_MECA_M="" FD_CI_M=""
+prendre_meca_machine() {  # <nom de l'étape>
+  local nom=$1 t0=$SECONDS etat="" qui marque
+  marque="$BASHPID $(date +%s) partie-mecanique $PREFIX $nom"
+  exec {FD_MECA_M}>"$SLOTS/meca.lock"
+  until flock -n "$FD_MECA_M"; do
+    qui=$(cut -d' ' -f3- "$SLOTS/meca.qui" 2>/dev/null | sed 's/^partie-mecanique //')
+    [ "$etat" = "meca:$qui" ] || { etat="meca:$qui"; note "$nom : partie mécanique en attente de celle d'un autre lot sur la machine (${qui:-détenteur non identifié} ; $SLOTS/meca.lock)"; }
+    [ $((SECONDS - t0)) -lt "$MECA_MACHINE_ATTENTE_S" ] || { note "ABANDON : $nom : verrou des parties mécaniques de la machine pas obtenu en $((SECONDS - t0)) s"; rendre_meca_machine; return 1; }
+    sleep "$MECA_MACHINE_PAS_S"
+  done
+  echo "$marque" >"$SLOTS/meca.qui"
+  exec {FD_CI_M}>"$SLOTS/ci-locale.lock"
+  until flock -n "$FD_CI_M"; do
+    qui=$(cut -d' ' -f3- "$SLOTS/ci-locale.qui" 2>/dev/null)
+    [ "$etat" = "ci:$qui" ] || { etat="ci:$qui"; note "$nom : partie mécanique en attente du job de CI de la machine (${qui:-détenteur non identifié} ; $SLOTS/ci-locale.lock)"; }
+    [ $((SECONDS - t0)) -lt "$MECA_MACHINE_ATTENTE_S" ] || { note "ABANDON : $nom : verrou de la CI locale pas obtenu en $((SECONDS - t0)) s"; rendre_meca_machine; return 1; }
+    sleep "$MECA_MACHINE_PAS_S"
+  done
+  echo "$marque" >"$SLOTS/ci-locale.qui"
+  [ -n "$etat" ] && note "$nom : verrous de la machine pris après $((SECONDS - t0)) s (parties mécaniques, CI locale)"
+  return 0
+}
+rendre_meca_machine() {  # les marques ne sont effacées que si elles sont encore les nôtres
+  local f
+  for f in meca ci-locale; do
+    [ "$(cut -d' ' -f1 "$SLOTS/$f.qui" 2>/dev/null)" = "$BASHPID" ] && grep -q ' partie-mecanique ' "$SLOTS/$f.qui" && rm -f "$SLOTS/$f.qui"
+  done
+  [ -n "$FD_CI_M" ] && { flock -u "$FD_CI_M"; exec {FD_CI_M}>&-; }
+  [ -n "$FD_MECA_M" ] && { flock -u "$FD_MECA_M"; exec {FD_MECA_M}>&-; }
+  FD_CI_M="" FD_MECA_M=""
+}
+
+# Partie mécanique de la fin d'une application, jouée par $MECA sans Claude : suite complète, lint, typage, build,
+# e2e, audit, contrôles de la liste, puis l'état de la PR face à la release. Le rapport va dans <rapport>.
+# Retour : 0 vert, 1 rouge, 2 ni créneau ni mémoire, 3 n'a pas pu tourner (préparation, script), 4 non joué (une
+# commande n'a pas pu tourner, sortie 3 du moteur : port des e2e tenu par un processus étranger au lot).
 mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
   local nom=$1 repo=$2 br=$3 base=$4 rapport=$5 tour=${6:-1} dir liste j rc n t0 allege="" fd reprise="" longues
   dir=$(dossier "$repo" FIN) || return 3
   # une partie mécanique à la fois dans le lot : l'autre file de FIN attend ici, sans créneau pris
   exec {fd}>"$LOGS/$PREFIX-meca.lock"
   flock -n "$fd" || { note "$nom : partie mécanique en attente de celle de l'autre file"; flock "$fd"; }
-  prendre_creneau || { exec {fd}>&-; return 2; }
-  if ! git_seul "$repo" preparer "$dir" "$nom" "$br" "$base" >>"$CHAIN" 2>&1; then
-    note "ÉCHEC préparation $nom (partie mécanique)"; rendre_creneau; exec {fd}>&-; return 3
+  prendre_meca_machine "$nom" || { exec {fd}>&-; return 2; }
+  prendre_creneau || { rendre_meca_machine; exec {fd}>&-; return 2; }
+  # aucun processus lancé d'ici ne doit hériter des verrous (un serveur resté en vie les garderait)
+  if ! git_seul "$repo" preparer "$dir" "$nom" "$br" "$base" >>"$CHAIN" 2>&1 {fd}>&- {FD_MECA_M}>&- {FD_CI_M}>&-; then
+    note "ÉCHEC préparation $nom (partie mécanique)"; rendre_creneau; rendre_meca_machine; exec {fd}>&-; return 3
   fi
   [ "$tour" -gt 1 ] && allege=1
   liste=$LOT/fin-mecanique-$repo.txt; [ -f "$liste" ] || liste=""
@@ -771,11 +821,14 @@ mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
   t0=$SECONDS
   MECA_ALLEGE=$allege MECA_REPRISE=$reprise MECA_CIBLE=$MECA_CIBLE MECA_CIBLE_MAX=$MECA_CIBLE_MAX \
     MECA_REPRISE_COMPLETE=$MECA_REPRISE_COMPLETE WORKERS=$WORKERS_FIN VERIF=$VERIF_FIN \
-    "$MECA" "$repo" "$dir" "origin/$REL" "$j" ${liste:+"$liste"} >"$rapport" 2>>"$CHAIN" {fd}>&-; rc=$?
+    "$MECA" "$repo" "$dir" "origin/$REL" "$j" ${liste:+"$liste"} >"$rapport" 2>>"$CHAIN" {fd}>&- {FD_MECA_M}>&- {FD_CI_M}>&- {FD_SLOT}>&-; rc=$?
+  rendre_meca_machine
   # ce qui a été joué des commandes longues, en une ligne (« ciblée : N fichiers, M tests rouges », « ciblée réduite :
   # N fichiers (…) », « complète », « rouges rejoués seuls : … »)
   longues=$(sed -n 's/^Commandes longues : //p' "$rapport" | head -n 1)
   [ -n "$longues" ] && note "étape $nom : commandes longues : $longues"
+  # serveur d'e2e orphelin du lot arrêté par le moteur (port=E2E_PORT) : dit aussi au log de chaîne
+  sed -n 's/^\*\*Port libéré\*\* : \(.*\)\.$/\1/p' "$rapport" | while IFS= read -r l; do note "étape $nom : port libéré : $l"; done
   # PR en conflit avec la release : aucun run de PR ne partirait en fin de lot
   n=$(cd "$dir" && gh pr list --head "$br" --base "$REL" --state open --json number --jq '.[0].number // empty' 2>/dev/null)
   if [ "$rc" -le 1 ] && [ -n "$n" ] && [ "$(cd "$dir" && gh pr view "$n" --json mergeable --jq .mergeable 2>/dev/null)" = CONFLICTING ]; then
@@ -788,6 +841,8 @@ mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
        # têtes vertes en local : l'étape CI ne relance un rouge de tests (instable) que sur l'une d'elles
        git -C "$dir" rev-parse HEAD >>"$LOGS/$PREFIX-meca-verte-$(basename "$(workflow_de "$repo")" .yml)" ;;
     1) note "étape $nom : partie mécanique ROUGE en $((SECONDS - t0))s, $(sed -n 's/^Verdict : //p' "$rapport" | head -n 1) (rapport $rapport)" ;;
+    3) note "étape $nom : partie mécanique NON JOUÉE en $((SECONDS - t0))s, $(sed -n 's/^Verdict : //p' "$rapport" | head -n 1) $(sed -n 's/^Motif ([^)]*) : //p' "$rapport" | head -n 1 | sed 's/^./motif : &/') (rapport $rapport)"
+       rc=4 ;;
     *) note "ÉCHEC étape $nom : la partie mécanique n'a pas pu tourner (rc=$rc, voir $CHAIN)"; rc=3 ;;
   esac
   return $rc
@@ -798,7 +853,10 @@ mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
 # script de nouveau. La relecture vient d'abord : la suite complète ne tourne ainsi qu'une fois quand tout est vert.
 fin_appli() {  # <nom> FIN <repo> - <branche> <base> [opt]
   local nom=$1 repo=$3 br=$5 base=$6 tour r rapport
-  if [ -f "$LOT/step-$nom.md" ]; then
+  if [ -f "$LOT/step-$nom.md" ] && grep -qx "$nom" "$LOGS/$PREFIX-ok.txt" 2>/dev/null; then
+    # relance après une partie mécanique qui n'a pas tourné (rc 2 ou 4) : la relecture est déjà poussée
+    note "étape $nom : relecture déjà faite à un lancement précédent, partie mécanique seule"
+  elif [ -f "$LOT/step-$nom.md" ]; then
     FIN_MODE=RELECTURE etape "$@" || return $?
   else
     note "étape $nom : pas de step-$nom.md, donc pas de passe de relecture ; partie mécanique seule"
@@ -806,7 +864,9 @@ fin_appli() {  # <nom> FIN <repo> - <branche> <base> [opt]
   for ((tour = 1; tour <= MAX_TOURS_FIN; tour++)); do
     rapport=$LOGS/$PREFIX-$nom-meca-$tour.md
     mecanique "$nom" "$repo" "$br" "$base" "$rapport" "$tour"; r=$?
-    case $r in 0) return 0 ;; 2) return 2 ;; 3) return 1 ;; esac
+    # 4 : non joué (port des e2e tenu par un étranger, après trois nouveaux essais du moteur) : ni rouge ni passe de
+    # correction, et pas un passage de moins ; l'étape n'est pas notée faite, une relance la rejoue
+    case $r in 0) return 0 ;; 2|4) return 2 ;; 3) return 1 ;; esac
     [ "$tour" -lt "$MAX_TOURS_FIN" ] || break
     FIN_MODE=CORRECTION FIN_RAPPORT=$rapport FIN_TOUR=$((tour + 1)) etape "$nom-c$tour" FIN "$repo" - "$br" "$base" || return $?
   done
@@ -1133,7 +1193,7 @@ phase() {  # <phase> [<repo>]
     [ "$r" -eq 2 ] || echo "$1" >>"$FAITES"
     case $r in
       0) ok=$((ok + 1)) ;;
-      2) note "##### phase $VOIE arrêtée à $1 (créneau ou mémoire)"; echo "$ok:$ko $1" >"$LOGS/$PREFIX-bilan-$VOIE"; return 2 ;;
+      2) note "##### phase $VOIE arrêtée à $1 (créneau, mémoire, ou commande de la partie mécanique non jouée)"; echo "$ok:$ko $1" >"$LOGS/$PREFIX-bilan-$VOIE"; return 2 ;;
       *) ko="$ko $1"; note "##### étape $1 en échec, la phase continue" ;;
     esac
   done
@@ -1210,8 +1270,8 @@ case $MODE in
     if [ "$FIN_PARALLELE" = 1 ] && [ "$(wc -w <<<"$fin_repos")" -ge 2 ]; then
       note "##### phase FIN en $(wc -w <<<"$fin_repos") files parallèles : $fin_repos(parties mécaniques une à la fois)"
       pids=()
-      port=3123  # un port d'e2e par file, comme pour les voies A, B et C
-      for rp in $fin_repos; do E2E_PORT=$port phase FIN "$rp" & pids+=($!); port=$((port + 1)); done
+      ports=("$E2E_PORT_A" "$E2E_PORT_B" "$E2E_PORT_C") i=0  # un port d'e2e par file, comme pour les voies A, B et C
+      for rp in $fin_repos; do E2E_PORT=${ports[i]:-$((E2E_PORT_A + i))} phase FIN "$rp" & pids+=($!); i=$((i + 1)); done
       rf=0
       for p in "${pids[@]}"; do wait "$p"; r=$?; [ "$r" -eq 0 ] || { [ "$rf" -eq 2 ] || rf=$r; }; done
       VOIE=

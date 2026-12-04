@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Essai du passage allégé de fin-mecanique.sh (MECA_ALLEGE=1) et de la forme ciblée des commandes longues (reprise,
 # rouge puis ciblé, sélection vide, repli hors reprise, sélection réduite en reprise, rouges d'abord,
-# MECA_REPRISE_COMPLETE=1, MECA_CIBLE=0), sortie2=attente, si-diff= et la commande rejeu de la liste du back, sans
-# réseau : des dépôts git locaux, des listes de commandes qui comptent leurs passages.   bash tests/essai-fin-mecanique.sh      (sortie 0 = tout passe ; quelques secondes)
+# MECA_REPRISE_COMPLETE=1, MECA_CIBLE=0), sortie2=attente, si-diff=, la commande rejeu de la liste du back et
+# port=E2E_PORT (port des e2e tenu : orphelin du lot arrêté, étranger jamais), sans réseau : des dépôts git locaux, des
+# listes de commandes qui comptent leurs passages.   bash tests/essai-fin-mecanique.sh      (sortie 0 = tout passe)
 set -uo pipefail
 ICI=$(cd "$(dirname "$0")" && pwd)
 M=$(dirname "$ICI")/fin-mecanique.sh
@@ -261,6 +262,76 @@ verifier '[ $rc -eq 1 ] && grep -qF "ROUGE   **rejeu** (" "$T/rj4.md"' "cas roug
 rm -f "$T/pytest-args"
 MECA_REPRISE=$(gs rev-parse HEAD) mrj 5 >"$T/rj5.md"; rc=$?
 verifier '[ $rc -eq 0 ] && [ ! -e "$T/pytest-args" ] && grep -qF "sans objet **rejeu**" "$T/rj5.md"' "reprise sans fichier surveillé touché : sans objet, pytest pas lancé"
+
+# ---------------------------------------------------------------- port des e2e tenu
+# Un faux serveur d'e2e (serveur-e2e : script lancé par son shebang, il porte ce nom) écoute sur un port libre tiré au
+# hasard (jamais 3123-3125, ceux des lots réels de la machine). Orphelin du lot : lancé dans un sous-shell qui meurt
+# aussitôt, il est repris par systemd --user, hors de l'unité de l'essai. Étranger : enfant vivant de l'essai, ou
+# orphelin d'une autre unité (scope systemd-run).
+echo "18. port=E2E_PORT : orphelin du lot arrêté (TERM, puis KILL), étrangers jamais arrêtés : non joué, jamais rouge"
+mkdir -p "$T/bin"
+cat >"$T/bin/serveur-e2e" <<'FIN'
+#!/usr/bin/python3
+import os, signal, socket, sys, time
+if len(sys.argv) > 3:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # serveur qui ne meurt qu'au KILL
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen()
+open(sys.argv[2], "w").write(str(os.getpid()))
+time.sleep(float(os.environ.get("DUREE", "120")))
+FIN
+chmod +x "$T/bin/serveur-e2e"
+PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+SERVEURS=()
+trap 'for p in "${SERVEURS[@]}"; do kill -9 "$p" 2>/dev/null; done; rm -rf "$T"' EXIT
+ecoute() { local n=0; until ss -Hltn "sport = :$PORT" | grep -q .; do sleep 0.1; n=$((n + 1)); [ $n -lt 50 ] || return 1; done; }
+servi_par() { SERVEURS+=("$(cat "$T/ns.pid")"); cat "$T/ns.pid"; }
+vivant() { kill -0 "$1" 2>/dev/null; }
+joues_port() { wc -l <"$T/port-joue"; }
+cat >"$T/liste-port.txt" <<FIN
+e2e long port=E2E_PORT | echo joue >>$T/port-joue
+suite apres=e2e | echo suite >>$T/port-joue
+FIN
+mp() { MECA_DISQUE_MIO=1 MECA_TMP="$T/tmp" E2E_PORT=$PORT MECA_PORT_ESSAIS=${ESSAIS:-1} MECA_PORT_PAS_S=${PAS:-1} \
+         bash "$M" front "$T/r" origin/x "$T/jp$1" "$T/liste-port.txt" 2>"$T/p$1.err"; }
+lance_orphelin() { rm -f "$T/ns.pid"; ( "$@" & ); ecoute; until [ -s "$T/ns.pid" ]; do sleep 0.1; done; P=$(servi_par); }
+
+lance_orphelin "$T/bin/serveur-e2e" "$PORT" "$T/ns.pid"
+verifier '[ "$(ps -o ppid= -p "$P" | tr -d " ")" != "$$" ]' "orphelin : repris hors de l'essai (parent $(ps -o ppid= -p "$P" | tr -d " "))"
+: >"$T/port-joue"; mp 1 >"$T/p1.md"; rc=$?
+verifier '[ $rc -eq 0 ] && ! vivant "$P" && [ "$(joues_port)" -eq 2 ] && grep -qF "ok      **e2e**" "$T/p1.md"' "orphelin du lot arrêté, e2e et la suite jouées, vert"
+verifier 'grep -qF "**Port libéré** : port $PORT de \`e2e\` tenu par \`serveur-e2e\` (pid $P, unité" "$T/p1.md" && grep -qF "orphelin de l'\''unité du lot (parent disparu) : arrêté (TERM)." "$T/p1.md"' \
+  "rapport : port libéré, processus nommé, arrêté au TERM"
+lance_orphelin "$T/bin/serveur-e2e" "$PORT" "$T/ns.pid" sourd
+: >"$T/port-joue"; MECA_PORT_KILL_S=1 mp 2 >"$T/p2.md"; rc=$?
+verifier '[ $rc -eq 0 ] && ! vivant "$P" && [ "$(joues_port)" -eq 2 ] && grep -qF "arrêté (TERM, puis KILL après 1 s)." "$T/p2.md"' \
+  "orphelin sourd au TERM : KILL après le délai, commande jouée"
+rm -f "$T/ns.pid"; "$T/bin/serveur-e2e" "$PORT" "$T/ns.pid" & P=$!; SERVEURS+=("$P"); ecoute
+: >"$T/port-joue"; t=$SECONDS; ESSAIS=2 mp 3 >"$T/p3.md"; rc=$?; duree=$((SECONDS - t))
+verifier '[ $rc -eq 3 ] && vivant "$P" && [ ! -s "$T/port-joue" ] && grep -q "Verdict : \*\*NON JOUÉ\*\*" "$T/p3.md" && ! grep -q ROUGE "$T/p3.md"' \
+  "serveur de l'unité dont le parent vit : jamais arrêté, e2e non jouée, sortie 3, aucun rouge"
+verifier 'grep -qF "NON JOUÉ **e2e** (" "$T/p3.md" && grep -qF "port $PORT tenu par \`serveur-e2e\` (pid $P, unité" "$T/p3.md" && grep -qF "(3 essais, 1 s d'\''écart)" "$T/p3.md" && grep -qF "sautée  **suite** : dépend de \`e2e\`, qui n'\''a pas pu tourner" "$T/p3.md"' \
+  "motif au rapport (processus, essais), commande dépendante sautée non jouée"
+verifier '[ "$(grep -c "nouvel essai dans 1 s" "$T/p3.err")" -eq 2 ] && [ $duree -ge 2 ] && grep -q "^e2e	non-joue	" "$T/jp3/etat.tsv"' \
+  "deux nouveaux essais à 1 s d'écart avant de rendre non joué ($duree s), état non-joue noté"
+MECA_ALLEGE=1 ESSAIS=0 mp 3 >"$T/p3b.md"; rc=$?
+verifier '[ $rc -eq 3 ] && ! grep -qF "repris  **e2e**" "$T/p3b.md"' "passage allégé : une e2e non jouée n'est pas reprise comme verte"
+kill "$P" 2>/dev/null; wait "$P" 2>/dev/null
+rm -f "$T/ns.pid"; DUREE=2 "$T/bin/serveur-e2e" "$PORT" "$T/ns.pid" & SERVEURS+=($!); ecoute
+: >"$T/port-joue"; ESSAIS=3 PAS=2 mp 4 >"$T/p4.md"; rc=$?
+verifier '[ $rc -eq 0 ] && [ "$(joues_port)" -eq 2 ] && [ "$(grep -c "nouvel essai" "$T/p4.err")" -ge 1 ]' "port rendu pendant l'attente : jouée au nouvel essai"
+wait
+if systemd-run --user --scope -q true 2>/dev/null; then
+  lance_orphelin systemd-run --user --scope -q "$T/bin/serveur-e2e" "$PORT" "$T/ns.pid"
+  : >"$T/port-joue"; ESSAIS=0 mp 5 >"$T/p5.md"; rc=$?
+  verifier '[ $rc -eq 3 ] && vivant "$P" && [ ! -s "$T/port-joue" ] && grep -qF "unité \`run-" "$T/p5.md"' \
+    "orphelin d'une autre unité (scope systemd-run) : jamais arrêté, non joué"
+  kill "$P" 2>/dev/null
+else
+  echo "  (systemd-run --user --scope indisponible : cas de l'orphelin d'une autre unité non joué)"
+fi
 
 echo
 [ "$ECHECS" -eq 0 ] && echo "TOUT PASSE" || echo "$ECHECS ÉCHEC(S)"

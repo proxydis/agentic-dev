@@ -8,7 +8,8 @@
 # Liste des commandes : fin-mecanique-<app>.txt à côté de ce script (exemples fournis : un back Python, un front
 # Node), ou celle donnée en 5e argument (run-lot.sh passe <lot>/fin-mecanique-<app>.txt s'il existe). Une ligne par
 # commande, jouées dans l'ordre, dans le dépôt ; lignes vides et lignes en # ignorées, ligne sans « | » ignorée :
-#   <nom> [apres=<nom>[,<nom>…]] [sortie2=non-joue|attente] [long] [si-diff=<chemin>[,<chemin>…]] | <commande shell>
+#   <nom> [apres=<nom>[,<nom>…]] [sortie2=non-joue|attente] [long] [si-diff=<chemin>[,<chemin>…]] [port=E2E_PORT]
+#         | <commande shell>
 #   apres=<nom>        sautée si la commande <nom> (ou l'une d'elles) est rouge, sautée ou non jouée (e2e après build)
 #   sortie2=non-joue   une sortie 2 veut dire « n'a pas pu tourner », pas rouge, et compte verte : la CI de fin de lot
 #                      jugera (vérification qui dépend d'un service)
@@ -26,6 +27,16 @@
 #                      commande `long` verte au passage précédent est rejouée quand même si la correction touche ces
 #                      chemins (`git diff <tête de ce passage>..HEAD`) ou si elle y était « sans objet ». Pour un banc
 #                      long (rejeu complet, règle « scénario de rejeu ») qui n'a d'objet que si le lot touche ces chemins.
+#   port=<variable|numéro> la commande écoute sur ce port (port=E2E_PORT : celui des e2e, posé par run-lot.sh par file) ;
+#                      il est vérifié libre avant de la jouer. Tenu par un processus de la même unité systemd que ce
+#                      moteur dont le parent a disparu (serveur d'e2e laissé par un passage ou une passe précédente du
+#                      lot) : arrêté (TERM, puis KILL après MECA_PORT_KILL_S = 10 s), dit en tête du rapport, puis la
+#                      commande est jouée. Tenu par autre chose (autre unité, processus dont le parent vit, processus
+#                      invisible) : nouvel essai MECA_PORT_ESSAIS fois (3), toutes les MECA_PORT_PAS_S (120 s), puis
+#                      état non joué avec le motif, jamais rouge (sortie 3, comme sortie2=attente) : pas de passe de
+#                      correction pour un port pris. Motif : sur un lot réel, des e2e rouges en 0 s parce que leur port
+#                      était tenu par un serveur laissé par une passe précédente du lot, 56 min après la mort de son
+#                      lanceur ; une passe de correction de 47 min pour rien et un passage perdu sur trois.
 #   cible-de=<nom> [selection=<back|front-unit|front-e2e>]
 #                      forme ciblée de la commande longue <nom>, sur la ligne qui suit (ou n'importe où dans la
 #                      liste) : jamais jouée pour elle-même, seulement à la place de <nom>, sur la liste de tests du
@@ -73,7 +84,8 @@
 # forme ciblée, $CIBLE (fichier de la liste des tests, gardé dans $J) et $DEPUIS (sha à partir duquel les tests touchés
 # sont comptés : `vitest run --changed "$DEPUIS"`).
 #
-# Réglages (environnement) : WORKERS (4), E2E_PORT (3123), MECA_DELAI_S (délai par commande, 5400 s), MECA_TMP (racine
+# Réglages (environnement) : WORKERS (4), E2E_PORT (3123), MECA_PORT_ESSAIS (3), MECA_PORT_PAS_S (120), MECA_PORT_KILL_S
+# (10), MECA_DELAI_S (délai par commande, 5400 s), MECA_TMP (racine
 # des dossiers temporaires, ~/.cache/run-lot/meca), MECA_DISQUE_MIO (disque libre exigé sous MECA_TMP, 8192 Mio),
 # MECA_CIBLE (1), MECA_CIBLE_MAX (400), CIBLE_TESTS (cible-tests.py à côté de ce script).
 # Toutes les commandes sont jouées, même après un rouge : la passe de correction reçoit la liste entière d'un coup.
@@ -150,6 +162,71 @@ motif_du_journal() {
 }
 # l'état d'avant est toujours lu (la tête du dernier passage complet se transmet d'un passage à l'autre), mais il ne
 # décide de rien hors passage allégé
+# Port d'une commande `port=` : processus qui l'écoutent, unité systemd d'un processus, orphelin ou non.
+PORT_ESSAIS=${MECA_PORT_ESSAIS:-3} PORT_PAS=${MECA_PORT_PAS_S:-120} PORT_KILL=${MECA_PORT_KILL_S:-10}
+SS=${MECA_SS:-ss}
+pids_du_port() {  # <port> : « - » si le port est tenu par un processus invisible (autre utilisateur), rien s'il est libre
+  local sortie
+  sortie=$("$SS" -Hltnp "sport = :$1" 2>/dev/null) || return 0
+  [ -n "$sortie" ] || return 0
+  grep -oE 'pid=[0-9]+' <<<"$sortie" | cut -d= -f2 | sort -u | grep . || echo -
+}
+# unité d'un processus : chemin de son cgroup jusqu'au dernier composant en .service ou .scope (l'unit d'un `impl`
+# lancé par systemd-run ; pas user@<uid>.service, qui les contient toutes), sinon le chemin entier
+unite_de() {
+  local cg; cg=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+  [[ $cg =~ ^(.*/[^/]+\.(service|scope))(/.*)?$ ]] && cg=${BASH_REMATCH[1]}
+  echo "$cg"
+}
+UNITE=$(unite_de $$)
+ANCETRES=" "; p=$$; while [ "${p:-0}" -gt 1 ]; do ANCETRES+="$p "; p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); done
+# orphelin du lot : dans l'unité de ce moteur, pas l'un de ses ancêtres, et son parent n'est plus dans l'unité (repris
+# par systemd --user ou par init quand son lanceur est mort)
+orphelin_du_lot() {
+  local pid=$1 pp
+  [ -n "$UNITE" ] && [ "$(unite_de "$pid")" = "$UNITE" ] || return 1
+  [[ $ANCETRES == *" $pid "* ]] && return 1
+  pp=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  [ -n "$pp" ] || return 1
+  [ "$pp" -le 1 ] || [ "$(unite_de "$pp")" != "$UNITE" ]
+}
+decrire() { echo "\`$(ps -o comm= -p "$1" 2>/dev/null)\` (pid $1, unité \`$(unite_de "$1" | sed 's#.*/##')\`)"; }
+# Libère le port de la commande <nom> s'il est tenu par des orphelins du lot ; rend 0 quand il est libre, 1 sinon, avec
+# PORT_MOTIF. Les arrêts sont ajoutés à PORT_ARRETS (tête du rapport).
+liberer_port() {  # <nom> <port>
+  local nom=$1 port=$2 essai pids pid etrangers vus k
+  PORT_MOTIF=""
+  for ((essai = 0; essai <= PORT_ESSAIS; essai++)); do
+    pids=$(pids_du_port "$port")
+    [ -z "$pids" ] && return 0
+    etrangers=""
+    for pid in $pids; do
+      if [ "$pid" != - ] && orphelin_du_lot "$pid"; then
+        vus=$(decrire "$pid")
+        kill -TERM "$pid" 2>/dev/null
+        for ((k = 0; k < PORT_KILL * 10; k++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        if kill -0 "$pid" 2>/dev/null; then
+          kill -KILL "$pid" 2>/dev/null; sleep 0.5
+          PORT_ARRETS+=("port $port de \`$nom\` tenu par $vus, orphelin de l'unité du lot (parent disparu) : arrêté (TERM, puis KILL après $PORT_KILL s)")
+        else
+          PORT_ARRETS+=("port $port de \`$nom\` tenu par $vus, orphelin de l'unité du lot (parent disparu) : arrêté (TERM)")
+        fi
+        echo "fin-mecanique : $nom : port $port tenu par $vus, orphelin du lot : arrêté" >&2
+      elif [ "$pid" = - ]; then etrangers="${etrangers:+$etrangers, }un processus invisible (autre utilisateur ?)"
+      else etrangers="${etrangers:+$etrangers, }$(decrire "$pid")"; fi
+    done
+    [ -z "$etrangers" ] && { sleep 0.5; continue; }  # orphelins arrêtés : revérifié aussitôt
+    PORT_MOTIF="port $port tenu par $etrangers, qui n'est pas un orphelin de ce lot : rien n'est arrêté"
+    [ "$essai" -lt "$PORT_ESSAIS" ] || break
+    echo "fin-mecanique : $nom : $PORT_MOTIF ; nouvel essai dans $PORT_PAS s ($((essai + 1))/$PORT_ESSAIS)" >&2
+    sleep "$PORT_PAS"
+  done
+  [ -z "$(pids_du_port "$port")" ] && return 0
+  [ -n "$PORT_MOTIF" ] || PORT_MOTIF="port $port encore tenu après l'arrêt des orphelins du lot"
+  PORT_MOTIF="$PORT_MOTIF ($((PORT_ESSAIS + 1)) essais, $PORT_PAS s d'écart)"
+  return 1
+}
+PORT_ARRETS=()
 if [ -f "$J/etat.tsv" ]; then
   while IFS=$'\t' read -r a b c d e _; do
     [ -n "$a" ] && { AVANT[$a]=$b; AVANT_SHA[$a]=$c; AVANT_FORME[$a]=$d; AVANT_ENTIER[$a]=$e; }
@@ -171,11 +248,12 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   tete=${ligne%%|*}; cmd=${ligne#*|}; cmd=${cmd# }
   [ "$tete" = "$ligne" ] && continue  # pas de « | » : ligne ignorée
   read -r nom opts <<<"$tete"
-  apres=""; sortie2=""; long=""; compagne=""; sidiff=""; sd_txt=""
+  apres=""; sortie2=""; long=""; compagne=""; sidiff=""; sd_txt=""; port=""
   for o in $opts; do
     case $o in
       apres=*) apres=${o#apres=} ;; sortie2=non-joue) sortie2=1 ;; sortie2=attente) sortie2=attente ;;
       long) long=1 ;; cible-de=*) compagne=1 ;; si-diff=*) sidiff=${o#si-diff=} ;;
+      port=*) port=${o#port=}; [[ $port =~ ^[0-9]+$ ]] || port=${!port:-} ;;
     esac
   done
   [ -n "$compagne" ] && continue  # forme ciblée : jouée seulement à la place de sa commande longue
@@ -286,6 +364,13 @@ while IFS= read -r ligne || [ -n "$ligne" ]; do
   fi
   [ -n "$sd_txt" ] && forme_txt="$sd_txt${forme_txt:+ ; $forme_txt}"
   t0=$SECONDS
+  # port tenu : jamais rouge, jamais de passe de correction ; les commandes `apres=` sur elle sont sautées, non jouées
+  if [ -n "$port" ] && ! liberer_port "$nom" "$port"; then
+    ETAT[$nom]=non-joue; non_joues+=("$nom"); MOTIF[$nom]=$PORT_MOTIF
+    lignes+=("- NON JOUÉ **$nom** ($((SECONDS - t0)) s, $PORT_MOTIF) : \`$cmd\` (pas lancée)")
+    [ -n "$long" ] && longues[${#longues[@]}-1]+=" ; non jouée (port $port tenu)"
+    continue
+  fi
   # rouges d'abord (voir l'en-tête) : un rouge qui reste arrête la commande ; sinon le reste de la sélection
   if [ -n "$seuls" ] && [ -s "$seuls" ]; then
     nseuls=$(wc -l <"$seuls")
@@ -356,6 +441,7 @@ echo
 dont=""; [ "$repris" -gt 0 ] && dont=", dont $repris verte(s) au passage précédent et non rejouée(s)"
 [ "$cibles" -gt 0 ] && dont="$dont, $cibles commande(s) longue(s) en forme ciblée"
 for a in "${entetes[@]}"; do echo "$a"; echo; done
+for a in "${PORT_ARRETS[@]}"; do echo "**Port libéré** : $a."; echo; done
 if [ ${#rouges[@]} -gt 0 ]; then echo "Verdict : **ROUGE**, ${#rouges[@]} commande(s) sur $n : ${rouges[*]}."
 elif [ ${#non_joues[@]} -gt 0 ]; then
   echo "Verdict : **NON JOUÉ**, ${#non_joues[@]} commande(s) sur $n n'ont pas pu tourner : ${non_joues[*]} (ni vert ni rouge)."

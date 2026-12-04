@@ -4,10 +4,12 @@
 # pour Trello, un faux lanceur des preuves en réel. Un premier lot à trois voies avec la fin jouée en script (relecture,
 # partie mécanique rouge puis verte après une passe de correction), puis sa reprise, sans script, relue sur son seul
 # diff, puis deux reprises avec script : commandes longues en forme ciblée, puis MECA_CIBLE=0 (retour arrière), l'étape
-# CI face à des runs rouges scénarisés (test instable relancé une fois), enfin les preuves en réel de fin de voie
-# (vertes, rouges puis corrigées, non jouées, reportées après la FIN, désactivées, lot sans étape back), et leur rejeu
-# final après la CI (vert, rouge, sauté sur CI rouge, reporté puis joué par run-reel.sh --deployer) ; enfin la garde
-# du scénario de rejeu (carte marquée `rejeu` dans etapes.txt).
+# CI face à des runs rouges scénarisés (test instable relancé une fois), les preuves en réel de fin de voie (vertes,
+# rouges puis corrigées, non jouées, reportées après la FIN, désactivées, lot sans étape back) et leur rejeu final
+# après la CI (vert, rouge, sauté sur CI rouge, reporté puis joué par run-reel.sh --deployer), la garde du scénario de
+# rejeu (carte marquée `rejeu` dans etapes.txt), le port des e2e tenu à la fin du front (étranger : non joué, sans
+# passe ; orphelin du lot : arrêté), enfin deux lots en même temps (une partie mécanique à la fois sur la machine) et
+# une partie mécanique derrière un job de CI de la machine.
 # Durée : cinq minutes et demie environ (chaque étape CI du premier lot attend 60 s avant de lire un verdict).
 #   bash tests/essai-run-lot.sh      (sortie 0 = tout passe)
 #   RUN_LOT_ESSAI=/chemin/run-lot.sh bash tests/essai-run-lot.sh    essaie une copie d'atelier avant de l'installer
@@ -36,6 +38,21 @@ chmod +x "$T/bin/claude" "$T/bin/gh" "$T/bin/curl"
 cp "${RUN_LOT_ESSAI:-$RACINE/run-lot.sh}" "$T/run-lot.sh"
 cp "$RACINE/fin-mecanique.sh" "$T/fin-mecanique.sh"; chmod +x "$T/fin-mecanique.sh"
 cp "$RACINE/cible-tests.py" "$RACINE/reel-bilan.py" "$RACINE/run-reel.sh" "$T/"
+# ports des e2e de l'essai : trois ports libres consécutifs tirés au hasard, jamais 3123-3125 (lots réels de la machine)
+E2E_PORT_BASE=$(python3 -I -c 'import random, socket
+while True:
+    b, ok = random.randrange(40000, 60000), True
+    for p in range(b, b + 3):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            ok = False
+        s.close()
+    if ok:
+        print(b)
+        break')
+export E2E_PORT_BASE
 cp "$RACINE/garde-passe.py" "$T/garde-passe.py"
 cat >"$T/run-lot.conf" <<EOF
 PATH_LOT="$T/bin:/usr/local/bin:/usr/bin:/bin"
@@ -477,6 +494,88 @@ verifier '[ $rc -eq 0 ] && grep -q "OK étape A21 : back feat/1.0.0-lot poussée
   "scénarios présents : impl lancé ; « rejeu opt » : l'option opt tient (rien à pousser accepté)"
 verifier 'grep -qF "## Scénario de rejeu de la carte 1 (\`$d/etudes/rejeu-1.md\`, écrit en PRE)" "$T/logs/essai-10021-A21.prompt.md" && grep -q "source B décalée" "$T/logs/essai-10021-A21.prompt.md" && grep -q "cas du banc de rejeu du dépôt (.tests/rejeu/test_rejeu.py" "$T/logs/essai-10021-A21.prompt.md" && ! grep -q "Scénario de rejeu" "$T/logs/essai-10021-FINB.prompt.md" 2>/dev/null' \
   "prompt de la carte : son scénario et la consigne (cas du banc de rejeu)"
+
+# ---------------------------------------------------------------- port des e2e tenu
+echo "22. port des e2e du front tenu : par un étranger, non joué sans passe de correction ; par un orphelin du lot, arrêté"
+d=$T/lot-22; mkdir -p "$d"
+sed 's/PREFIX=essai-100/PREFIX=essai-10022/' "$T/lot/lot.conf" >"$d/lot.conf"
+printf 'FINB FIN back - feat/1.0.0-lot release/1.0.0\nFINF FIN front - feat/1.0.0-lot release/1.0.0\n' >"$d/etapes.txt"
+echo "Étape FINF : relis le lot avant la fin." >"$d/step-FINF.md"
+cp "$T/lot/common-back.md" "$T/lot/common-front.md" "$d/"
+echo 'ok | true' >"$d/fin-mecanique-back.txt"
+echo "e2e long port=E2E_PORT | echo \$E2E_PORT >>$T/e2e-22" >"$d/fin-mecanique-front.txt"
+cat >"$T/bin/serveur-e2e" <<'FIN'
+#!/usr/bin/python3
+import os, socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen()
+open(sys.argv[2], "w").write(str(os.getpid()))
+time.sleep(120)
+FIN
+chmod +x "$T/bin/serveur-e2e"
+PORT_F=$((E2E_PORT_BASE + 1))  # FIN en deux files : back sur la base, front sur la base + 1
+ecoute_f() { local n=0; until [ -s "$T/ns22.pid" ] && ss -Hltn "sport = :$PORT_F" | grep -q .; do sleep 0.1; n=$((n + 1)); [ $n -lt 50 ] || return 1; done; }
+C=$T/logs/essai-10022-impl-chain.log
+rm -f "$T/ns22.pid"; "$T/bin/serveur-e2e" "$PORT_F" "$T/ns22.pid" & ETR=$!; ecoute_f  # enfant vivant de l'essai
+MECA_PORT_ESSAIS=1 MECA_PORT_PAS_S=1 CI_PAS_S=1 bash "$T/run-lot.sh" "$d" impl >/dev/null 2>&1; rc=$?
+verifier '[ $rc -ne 0 ] && kill -0 "$ETR" 2>/dev/null && [ ! -e "$T/e2e-22" ] && grep -q "étape FINF : partie mécanique NON JOUÉE en [0-9]*s, \*\*NON JOUÉ\*\*, 1 commande(s) sur 1 n.ont pas pu tourner : e2e (ni vert ni rouge). motif : port $PORT_F tenu par .serveur-e2e. (pid $ETR" "$C"' \
+  "étranger : jamais arrêté, e2e pas lancée, ligne NON JOUÉE avec le motif"
+verifier '! ls "$T"/logs/essai-10022-FINF-c* >/dev/null 2>&1 && ! grep -q "FINF-c1" "$C" && ! grep -q "ÉCHEC étape FINF" "$C" && grep -q "phase FIN-front arrêtée à FINF" "$C"' \
+  "aucune passe de correction, pas un échec : phase arrêtée"
+verifier '! grep -qx FINF "$T/logs/essai-10022-faites.txt" && grep -qx FINB "$T/logs/essai-10022-faites.txt" && ! grep -qE "CI : PR [0-9]+ \((back|front)\) : " "$C"' \
+  "FINF pas notée faite (la relance la rejoue), pas de CI"
+kill "$ETR"; wait "$ETR" 2>/dev/null
+rm -f "$T/ns22.pid"; ( "$T/bin/serveur-e2e" "$PORT_F" "$T/ns22.pid" & ); ecoute_f; ORPH=$(cat "$T/ns22.pid")
+DEJA=$(wc -l <"$C")
+MECA_PORT_ESSAIS=1 MECA_PORT_PAS_S=1 CI_PAS_S=1 bash "$T/run-lot.sh" "$d" impl >/dev/null 2>&1; rc=$?
+tail -n +$((DEJA + 1)) "$C" >"$T/c22.log"
+verifier '[ $rc -eq 0 ] && ! kill -0 "$ORPH" 2>/dev/null && [ "$(cat "$T/e2e-22")" = "$PORT_F" ] && grep -q "étape FINF : port libéré : port $PORT_F de .e2e. tenu par .serveur-e2e. (pid $ORPH, unité .*orphelin de l.unité du lot (parent disparu) : arrêté (TERM)$" "$T/c22.log"' \
+  "relance, orphelin du lot sur le port : arrêté, dit au log de chaîne, e2e jouée sur E2E_PORT"
+verifier 'grep -q "étape FINF : relecture déjà faite à un lancement précédent, partie mécanique seule" "$T/c22.log" && [ "$(grep -c "=== étape FINF : run Claude" "$C")" -eq 1 ]' \
+  "relecture pas rejouée à la relance"
+verifier 'grep -q "OK étape FINF : partie mécanique verte" "$T/c22.log" && grep -qE "CI : PR [0-9]+ \(front\) : success" "$T/c22.log"' "partie mécanique verte, puis la CI"
+
+# ---------------------------------------------------------------- verrou de machine
+echo "23. deux lots en même temps : une partie mécanique à la fois sur la machine ; jamais pendant un job de CI de la machine"
+lot_meca() {  # <suffixe> <lignes d'etapes.txt> : la commande note son début et sa fin, et ce qu'elle voit des verrous
+  local d=$T/lot-$1
+  mkdir -p "$d"
+  sed "s/PREFIX=essai-100/PREFIX=essai-100$1/" "$T/lot/lot.conf" >"$d/lot.conf"
+  printf '%b' "$2" >"$d/etapes.txt"
+  cp "$T/lot/common-back.md" "$T/lot/common-front.md" "$d/"
+  for app in back front; do
+    echo "lente | echo \"debut $1\" >>$T/meca-23; flock -n $T/slots/ci-locale.lock true && echo \"$1 ci-locale libre\" >>$T/vu-23 || echo \"$1 ci-locale tenu\" >>$T/vu-23; flock -n $T/slots/meca.lock true || echo \"$1 meca tenu\" >>$T/vu-23; cut -d' ' -f3- $T/slots/ci-locale.qui >>$T/vu-23; sleep 3; echo \"fin $1\" >>$T/meca-23" >"$d/fin-mecanique-$app.txt"
+  done
+}
+lot_meca 23a 'FINB FIN back - feat/1.0.0-lot release/1.0.0\n'
+lot_meca 23b 'FINF FIN front - feat/1.0.0-lot release/1.0.0\n'
+rm -f "$T/meca-23" "$T/vu-23"
+MECA_MACHINE_PAS_S=1 CI_PAS_S=1 bash "$T/run-lot.sh" "$T/lot-23a" impl >/dev/null 2>&1 & LA=$!
+MECA_MACHINE_PAS_S=1 CI_PAS_S=1 bash "$T/run-lot.sh" "$T/lot-23b" impl >/dev/null 2>&1 & LB=$!
+wait "$LA"; ra=$?; wait "$LB"; rb=$?
+CA=$T/logs/essai-10023a-impl-chain.log CB=$T/logs/essai-10023b-impl-chain.log
+verifier '[ $ra -eq 0 ] && [ $rb -eq 0 ] && grep -q "OK étape FINB : partie mécanique verte" "$CA" && grep -q "OK étape FINF : partie mécanique verte" "$CB"' "les deux lots finis, parties mécaniques vertes"
+verifier '[ "$(tr "\n" " " <"$T/meca-23" | sed -E "s/debut (23[ab]) fin \1 //g")" = "" ] && [ "$(wc -l <"$T/meca-23")" -eq 4 ]' \
+  "jamais deux à la fois : $(tr "\n" " " <"$T/meca-23")"
+verifier '[ "$(cat "$CA" "$CB" | grep -c "partie mécanique en attente de celle d.un autre lot sur la machine (essai-10023[ab] FIN[BF] ; $T/slots/meca.lock)")" -eq 1 ] && [ "$(cat "$CA" "$CB" | grep -c "verrous de la machine pris après")" -eq 1 ]' \
+  "une seule ligne d'attente (au changement d'état), détenteur nommé, puis la prise"
+verifier '[ "$(grep -c "ci-locale tenu" "$T/vu-23")" -eq 2 ] && [ "$(grep -c "meca tenu" "$T/vu-23")" -eq 2 ] && grep -qx "partie-mecanique essai-10023a FINB" "$T/vu-23" && grep -qx "partie-mecanique essai-10023b FINF" "$T/vu-23"' \
+  "pendant la partie mécanique : verrous de la machine et de la CI locale tenus, marque partie-mecanique dans ci-locale.qui"
+verifier '[ ! -e "$T/slots/ci-locale.qui" ] && [ ! -e "$T/slots/meca.qui" ] && flock -n "$T/slots/ci-locale.lock" true && flock -n "$T/slots/meca.lock" true' \
+  "après : verrous rendus, marques effacées"
+lot_meca 23c 'FINB FIN back - feat/1.0.0-lot release/1.0.0\n'
+rm -f "$T/meca-23" "$T/vu-23"
+( exec 9>"$T/slots/ci-locale.lock"; flock 9; echo "$BASHPID $(date +%s) exemple/app-back tests run 9" >"$T/slots/ci-locale.qui"; exec sleep 5 ) & JOB=$!
+until [ -s "$T/slots/ci-locale.qui" ]; do sleep 0.1; done
+MECA_MACHINE_PAS_S=1 CI_PAS_S=1 bash "$T/run-lot.sh" "$T/lot-23c" impl >/dev/null 2>&1; rc=$?
+wait "$JOB"
+CC=$T/logs/essai-10023c-impl-chain.log
+verifier '[ $rc -eq 0 ] && [ "$(grep -c "FINB : partie mécanique en attente du job de CI de la machine (exemple/app-back tests run 9 ; $T/slots/ci-locale.lock)" "$CC")" -eq 1 ]' \
+  "job de CI en cours : la partie mécanique l'attend, une ligne au log"
+verifier 'grep -qE "FINB : verrous de la machine pris après [3-9] s" "$CC" && [ "$(ligne_de "verrous de la machine pris" "$CC")" -lt "$(ligne_de "partie mécanique sans Claude" "$CC")" ] && grep -q "OK étape FINB : partie mécanique verte" "$CC"' \
+  "jouée après la fin du job de CI"
 
 echo
 if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; tail -n 15 "${CHAINE_R2:-/dev/null}" 2>/dev/null; tail -n 30 "${CHAINE_CI:-/dev/null}" 2>/dev/null; fi
