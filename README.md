@@ -59,25 +59,39 @@ MERGE with non-blocking points at reviews 1 and 2, REWORK without a blocking poi
 non-blocking points than cards created during the review. A point found after the 1st review in code unchanged since
 then is non-blocking, unless it touches security.
 
-**Before the review.** The first handover to review requires the real-world evidence of the batch (`passe --reel
-<file>`): for each card that depends on an external service (AI model, hosted database, e-mail, captcha, data source,
-storage), the command or journey played on pre-production and its result, or `--reel aucun`. A human action without
+**Before the review.** The first handover to review requires the real-world evidence of the batch: preferably the
+folder of the scripted evidence reports (`passe --reel <folder>`, see "Scripted real-world evidence" below), otherwise
+a file (`passe --reel <file>`) giving, for each card that depends on an external service (AI model, hosted database,
+e-mail, captcha, data source, storage), the command or journey played on pre-production and its result, or `--reel
+aucun`. A folder is refused if a report is unreadable, red (outside a dated quarantine) or played on a commit other
+than the PR head; the refusal then gives the replay command (`run-reel.sh <batch folder> --deployer`). Evidence that
+could not be played passes, listed with its reason in the handover message and in the reviewer's instructions, along
+with class M evidence and the report paths: green scripted evidence is not replayed by hand, the reviewer reads its
+code in the diff. A human action without
 which a card cannot be checked for real is declared with `intervention --ajouter … --avant revue`: the review is
 refused until it is done, or until the cards that depend on it are deferred. After a rework, `passe` requires the
 report of a counter-review (`--contre-relecture <file>`): a separate pass that read the rework diff with the review
 grid, asking only what the fix breaks, misses or lets through. When the first handover gave an evidence file, every
-return to review brings its own: `--reel <file>` with the evidence replayed on the rework head, or `--reel inchange
+return to review brings its own: `--reel <folder|file>` with the evidence replayed on the rework head, or `--reel inchange
 --motif "<why the rework touches no criterion played for real>"` (20 characters at least). The reviewer's instructions
 quote the file, or the reason to check against the diff; a false reason is a blocking point. The short lane is exempt.
 
-**Playing the evidence: `run-reel.sh`.** `run-reel.sh <folder> [<evidence file>]` starts at the same time one Claude
-pass per `step-REEL<suffix>.md` instruction in the folder (for example one for the back's real model draws, one for the
+**Playing the evidence: `run-reel.sh`.** `run-reel.sh <folder> [<evidence file>] [--deployer]` first plays, without
+Claude, the folder's scripted lists (`reel-back.txt`, `reel-front.txt`, or the ones next to the script when the
+folder's `lot.conf` sets `REEL_FIN_DE_VOIE=1`), in `REPO_BACK` and `REPO_FRONT` as they are, with the same stable lines
+as `run-lot.sh` and the reports under `<folder>/reel-scripte/` (the folder to give to `passe --reel`). With
+`--deployer`, the folder is the batch folder, and `run-lot.sh`'s final replay is played on demand (`run-lot.sh
+<folder> reel-final`: "pre-production free" guard, deployment of the back head, replay of every card): the command to
+run when that replay was postponed, or after fixing a red. Then it starts at the same time one Claude pass per
+`step-REEL<suffix>.md` instruction in the folder, for the evidence the script does not cover (classes M and X, evidence
+not written yet) (for example one for the back's real model draws, one for the
 Playwright journeys on the preview), waits for all of them, then appends their sections, in name order, to the end of
 the evidence file. Each pass only writes its own section (`<folder>/reel-sections/reel<suffix>.md`, a separate subfolder: the launcher refuses to start if a section has the evidence file's path). The frame added to every
 instruction asks for independent draws to run at the same time. When a server-side cache would serve an identical draw
 again, each draw must be made distinct by an input with no effect on the criterion (a departure time shifted by a few
 minutes) instead of waiting for the cache to expire: three draws 31 min apart behind a 30 min cache made a one-hour
-pass, almost all of it waiting. `REEL_PARTAGE` names the quotas the passes share. Test: `bash tests/essai-run-reel.sh`.
+pass, almost all of it waiting. `REEL_PARTAGE` names the quotas the passes share. Exit code with lists: 1 if a list is red or a pass failed, otherwise
+3 if a list could not be played (never a green), otherwise 0. Test: `bash tests/essai-run-reel.sh`.
 
 **Short lane.** After the batch is merged, a fix that only touches CI, tests or documentation is recognized from its
 files (`motif_voie_courte`, which includes the scripts only CI runs, `scripts/ci/`): reviewed on its diff, with no preview deployment and no counter-review, outside the
@@ -94,7 +108,11 @@ declared with `--apres-deploiement`, or reclassified (`reglage <v> --classer N -
 the delivery. `ouvrir-livraison <v> --sans-reglages "<reason>"` overrides the check, with the reason and the skipped
 settings in the batch log; the relay never overrides it. Every setting, after deployment ones included, must be marked
 done with its proof (`reglage <v> --fait N --preuve …`) before the handover to production checks, and the reviewer
-checks them first.
+checks them first. A **long observation** (a 12 or 24 h reading, a measurement after deployment) is declared with
+`--observation` (or reclassified, `--classer N --observation`): listed everywhere, it blocks neither the opening of the
+delivery PRs, nor the handover to production checks, nor the end of the batch, which still report it open; it is
+proven when the reading is done. On a real batch, a 24 h reading declared as an ordinary setting held back the handover
+to production checks for 12 h.
 
 **Delivery PRs in conflict.** GitHub starts no PR CI on a PR in conflict with its base: the relay would wait for a run
 that never comes, in silence, up to the step's cap. So the relay checks each delivery PR's merge state while it waits
@@ -207,6 +225,7 @@ context into the cache: that is most of a turn's cost, far more than the work it
 ```
 run-lot.sh <batch-folder> pre    # PRE phase only: studies, measurements, arbitration questions
 run-lot.sh <batch-folder> impl   # lanes A, B (and C) in parallel, FIN phase, then CI of the batch PRs
+run-lot.sh <batch-folder> reel-final   # final replay of the real-world evidence only (run-reel.sh --deployer)
 ```
 
 The launcher runs in a systemd unit whose name starts with the agent id (`dev-100-impl`), with a memory cap and an
@@ -224,12 +243,14 @@ systemd-run --user --unit dev-100-impl --property=MemoryHigh=6G --property=Memor
 | File | Role |
 |---|---|
 | `lot.conf` | `VERSION`, `REL` (release branch), `PREFIX` (log prefix), `REPO_BACK`, `REPO_FRONT`, `LOGS`, and the `CARTE` table (card number → Trello id) |
-| `etapes.txt` | One step per line: `<name> <phase> <repo> <card\|-> <branch> <base> [opt]`, re-read at each step (editable while running) |
+| `etapes.txt` | One step per line: `<name> <phase> <repo> <card\|-> <branch> <base> [opt] [rejeu]` (options in any order), re-read at each step (editable while running) |
 | `step-<name>.md` | The step's instructions |
 | `card-<n>.md` | The card's text |
 | `common-back.md`, `common-front.md` | The shared frame of each application's passes |
 | `arbitrages.md` | The agent's decisions and the human's answers, attached to every pass |
 | `fin-mecanique-<app>.txt` | Optional: the batch's own list of end-of-batch commands, instead of the one next to `fin-mecanique.sh` |
+| `reel-<app>.txt` | Optional: the batch's own list of scripted real-world evidence, instead of the one next to the launcher |
+| `etudes/rejeu-<card>.md` | The replay scenario of a card marked `rejeu`, written in PRE |
 
 **Phases.**
 
@@ -275,8 +296,17 @@ systemd-run --user --unit dev-100-impl --property=MemoryHigh=6G --property=Memor
   (`REPRISE_DEPUIS_BACK`, `REPRISE_DEPUIS_FRONT`; `-` forces a review of the whole batch).
 - **CI**: during the batch, a label (`ci-en-pause`) makes the PR jobs skip and cancels runs already started. Your
   workflows must test that label in the `if:` of their PR jobs. At the end of the batch, the launcher removes the
-  label, reopens the PRs, waits for the verdicts and writes them to its log. A red unrelated to the code (Sonar task
-  failure, network outage) is re-run once.
+  label, reopens the PRs, waits for the verdicts and writes them to its log. One re-run per run, whatever the reason:
+  a red unrelated to the code (`MOTIFS_NON_CODE`: Sonar task failure or analyzer out of memory, network outage, job
+  refused by a self-hosted runner's hook) is re-run once; so is a run red on test steps only (`CI_ETAPES_TESTS`, never
+  `CI_ETAPES_AUTRES`: lint, typing, build…) on a head whose local mechanical part was green (a flaky test): green on the
+  re-run, each red test of the first attempt is logged as `INSTABLE <test>` in the chain log, one line in a stable
+  format, to quarantine it (`CI_RELANCE_INSTABLE=0` disables this). The wait for verdicts (`CI_ATTENTE_MAX_S`, 3 h) is
+  extended one hour at a time (`CI_PROLONGATION_S`), up to `CI_ATTENTE_PLAFOND_S` (6 h), as long as a job is running or
+  finished within the hour (`CI_PROGRES_S`); a last reading of the verdicts precedes any "no verdict". Restarting
+  `impl` after "no verdict" does not reopen a PR whose head has not moved: the previous CI step's run is adopted
+  (running, queued, green; red with `CI_ADOPTER_ROUGE=1`, which re-runs its red jobs) instead of being cancelled by a
+  reopening.
 
 **Slots.** At most `MAX_VOIES` (3) Claude Code passes at once on the machine, across all batches and agents (`flock`
 locks in `slots/`). Each pass needs `SEUIL_MIO` of available memory when it starts. A heavy job from an agent (a unit
@@ -288,25 +318,133 @@ the agents.
 Machine settings: [`run-lot.example.conf`](run-lot.example.conf), to copy as `run-lot.conf`.
 
 **`fin-mecanique.sh`.** `fin-mecanique.sh <back|front> <repository> <base> <log folder> [<list>]` plays every command
-of the list in order, in the repository, even after a red (the fix pass gets the whole list at once), and writes a
-Markdown report on its standard output; each command has its own log. One line per command:
-`<name> [apres=<name>] [sortie2=non-joue] | <shell command>`: `apres=` skips the command when the named one is not
-green (e2e after build), `sortie2=non-joue` reads exit code 2 as "could not run" rather than red. The commands get
-`$W` (workers), `$J` (log folder), `$T` (temporary folder of the run), `$BASE`, `$E2E_PORT` and `$VERIF`. `$T` lives
-under `MECA_TMP` (default `~/.cache/run-lot/meca`), outside `/tmp` (often a small tmpfs) and outside any git
-repository (tests that run `git ls-files` in their temporary folder would see the enclosing repository): the script
-refuses to run inside a git repository, and deletes `$T` on exit. It does not start either when the disk holding `$T`
-has less than `MECA_DISQUE_MIO` free (exit 2: nothing played), since a full disk would give false reds. Each command is
-capped at `MECA_DELAI_S` seconds. Exit 0: all green; 1: at least one red; 2: nothing could be played. Example lists for
-a Python back and a Node front: [`fin-mecanique-back.txt`](fin-mecanique-back.txt),
-[`fin-mecanique-front.txt`](fin-mecanique-front.txt).
+of the list in order, in the repository, even after a red (the fix pass receives the whole list at once), and writes a
+Markdown report to standard output; each command has its own log. One line per command: `<name>
+[apres=<name>[,<name>…]] [sortie2=non-joue|attente] [long] [si-diff=<paths>] [port=E2E_PORT] | <shell command>`, plus
+companion lines `<name> cible-de=<long command> [selection=…] | <command>`:
+- `apres=` skips the command when one of the named ones is not green (e2e after build);
+- `sortie2=non-joue` reads exit code 2 as "could not run" and counts it green (the CI will judge); `sortie2=attente`
+  reads it the same way but **never** counts it green: not-played state, reason read from its log, and the `apres=`
+  commands on it are skipped (pre-production not serving the right commit, access, budget);
+- `long` marks a long command (full suite, e2e): lighter pass and targeted form, below;
+- `si-diff=<path>[,<path>…]` only plays the command if a file of the batch diff (`$BASE...HEAD`) or, in a rework, of
+  the rework diff matches one of the paths (shell patterns); otherwise it counts green, "not applicable". After a fix, a
+  green `long` command is only replayed if the fix touches those paths;
+- `port=E2E_PORT` checks the command's port before playing it: held by a process of the engine's unit whose parent is
+  gone (an e2e server left by an earlier pass of the batch), it is stopped (TERM, then KILL after `MECA_PORT_KILL_S`),
+  and the report says so; held by anything else, `MECA_PORT_ESSAIS` new attempts every `MECA_PORT_PAS_S`, then the
+  not-played state, never red, never a fix pass. On a real batch, e2e tests red in 0 s because an orphan server held
+  their port had cost a 47 min fix pass for nothing.
+
+The commands get `$W` (workers), `$J` (log folder), `$T` (the pass's temporary folder), `$BASE`, `$E2E_PORT`, `$VERIF`,
+and for a targeted form `$CIBLE` (the list of tests) and `$DEPUIS`. `$T` lives under `MECA_TMP` (by default
+`~/.cache/run-lot/meca`), outside `/tmp` (often a small tmpfs) and outside any git repository (tests that run `git
+ls-files` in their temporary folder would see the enclosing repository): the script refuses to run inside a git
+repository, and deletes `$T` on exit. It does not start either when the disk of `$T` has less than `MECA_DISQUE_MIO`
+free (exit 2: nothing is played), since a full disk would give false reds. Each command is capped at `MECA_DELAI_S`
+seconds. Exit 0: all green; 1: at least one red; 2: nothing could be played; 3: no red, but at least one command not
+played (neither green nor red: the launcher starts no fix pass, and the step is not recorded as done). `MECA_TITRE`
+replaces the report title. Example lists for a Python back end and a Node front end:
+[`fin-mecanique-back.txt`](fin-mecanique-back.txt), [`fin-mecanique-front.txt`](fin-mecanique-front.txt).
+
+**Lighter rework: targeted form of the long commands.** On a real batch, a rework for a single defect replayed the
+back's full suite three times (over 65 min each) when 2 red tests were known from the first pass. So a `long` command
+that has a companion line `cible-de=<name>` is played in its targeted form, on the list of tests computed by
+[`cible-tests.py`](cible-tests.py):
+- in a rework (`MECA_REPRISE`, set by the launcher at each pass of a recognized rework): the tests touched by the rework
+  diff; the full suite is played once, by the CI at the end of the rework;
+- after a fix, for a long command red at the previous pass: its red tests (read from its log) and the tests touched
+  since; the red ones are **replayed alone first**, and if one is still red, the command stops there: within minutes
+  you know whether the fix holds;
+- empty selection: nothing is started ("nothing to play"); outside a rework, a selection too wide (more than
+  `MECA_CIBLE_MAX` test files, 400) or a changed test configuration file falls back to the full command, stated in the
+  report. In a rework, never a local full suite: the selection is **reduced** by whole levels under the cap (red tests,
+  changed tests, direct importers, then depth 2…), the rest is left to the CI, and a changed configuration gives a
+  warning at the top of the report. As soon as a module reached from the application's entry point changes, the
+  transitive closure quickly covers more than half of the test files.
+
+Back-end selection: changed `test_*.py` files and their transitive importers, through a static analysis of the
+`import` statements (nothing from the repository is executed) in the sources (`CIBLE_SOURCES`, `app` by default) and
+`tests/`; front-end unit tests: `vitest --changed` chooses by itself, the list only carries the red ones; e2e: changed
+e2e files (`CIBLE_E2E_DOSSIER`, `CIBLE_E2E_SUFFIXE`) and red ones, if the e2e launcher (`CIBLE_E2E_LANCEUR`) reads
+`E2E_FICHIERS`. The first pass of a batch that is not a rework does not change. `MECA_CIBLE=0` goes back to the full
+commands, `MECA_REPRISE_COMPLETE=1` to the full fallback in a rework. The chain log states in one line what was played
+("commandes longues : tests ciblée : 3 fichiers, 2 tests rouges").
+
+**Scripted real-world evidence.** Real-world evidence (a criterion that depends on an external service, played on
+pre-production) is written with the card, by the card's pass, in the repository's evidence folder
+(`REEL_PREUVES_DOSSIER`, `tests/reel` by default), and played by script. On a real batch, the back's first evidence ran
+11 h after the end of its lane, and most of the defects found for real were within reach of scriptable evidence, at the
+cost of three reworks. Classes: **S**, scriptable and deterministic; **T**, scriptable but dependent on a real
+situation (it checks its situation first and, when it is absent, reports itself "not played"); **M**, judgment of a
+model or a human (the structure is scripted, the judgment stays with the reviewer); **X**, not automatable (by eye, in
+review or in production).
+
+The lists [`reel-back.txt`](reel-back.txt) and [`reel-front.txt`](reel-front.txt) (examples: replace them with your
+application's launchers) are played by `fin-mecanique.sh`: wait for the commit served by pre-production, then the
+evidence launcher, with `sortie2=attente`. A launcher's contract: exit 0 green, 1 at least one red piece of evidence, 2
+"could not run" with the reason on the first line; it writes `rapport.md` and `rapport.json` (format: header of
+[`reel-bilan.py`](reel-bilan.py)) in `$J`. The path of the access file (`REEL_ACCES`) is passed to the launchers, never
+its content; a Claude pass never reads it. The variables named by `REEL_EXPORTS` (test accounts) are exported from
+`lot.conf`.
+
+With `REEL_FIN_DE_VOIE=1` in `lot.conf` (default 0: nothing changes), `run-lot.sh impl`:
+1. **at the end of the lanes**, before FIN: "pre-production free" guard (another cycle of `CYCLES` in
+   `deploiement-revue`, `revue` or `validation-prod`: evidence postponed until after FIN, without blocking the batch);
+   deployment of the batch's back branch (`gh workflow run $REEL_DEPLOIEMENT_WORKFLOW --ref <branch> -f
+   $REEL_DEPLOIEMENT_ENTREE=true`, `REEL_BRANCHES_ADMISES` branches only, once per head, skipped when the health route
+   `REEL_SANTE` already serves the head; without a back step, the front is played against the served commit); back then
+   front lists, never during a mechanical part; the front waits for a free slot. A red side gets a fix pass (code or
+   evidence, never weakening the criterion), then a new deployment and a replay of the red cards only,
+   `MAX_TOURS_REEL` rounds; a not-played side never gets a pass. One stable line per side and per round: `REEL : <app>
+   : vert|rouge|non joué, tour <n>, commit <sha>, <k> preuves, <r> rouges, <j> non jouées, rapport <path>`;
+2. **after an end-of-batch CI green on both sides**: final replay of every card on the final heads, without a fix pass,
+   under `<LOGS>/<PREFIX>-reel/final/`. Last line of the chain log: `REEL : dossier pour cycle-lot passe --reel :
+   <path>`; or `REEL : final rouge …` (failure exit, the hand goes back to the agent as after a red CI); or `REEL : final
+   reporté …` followed by the exact command (`run-reel.sh <batch> --deployer`); or `REEL : pas de rejeu final : CI de
+   fin de lot pas verte …`. The agent neither deploys nor replays by hand.
+
+The review grid has a "Evidence that does not prove its criterion" family: green evidence is not replayed, its code is
+read in the diff.
+
+**Replay scenario.** A card that touches code judged over time (data ingestion, stream processing, scheduling) is
+marked `rejeu` in `etapes.txt`. Its scenario is written in PRE, before its first commit, in
+`<batch>/etudes/rejeu-<card>.md`: the recorded data to replay, the added events (shift, outage, restart), the criterion
+that must pass at each step, and the current head on which it must go red if the card fixes a defect. The PRE pass
+frame names the marked cards; `impl` refuses to start without that non-empty file, naming the card; the card's pass
+receives its scenario, which becomes a case of the repository's replay bench (`REJEU_BANC`), never a new hand-written
+bench. Base and head are compared with the same seed (the bench's reference seed, if it has one). At the end of the
+batch, the full replay is a `long si-diff=<watched paths>` command of the back list (example in
+[`fin-mecanique-back.txt`](fin-mecanique-back.txt)): it is only played if the diff touches those paths. The review
+checks three things ([`GRILLE-REVUE.md`](GRILLE-REVUE.md), "Scénario de rejeu"). On a real batch, such defects only
+showed for real after 4 to 12 h of observation, at the cost of three reworks.
+
+**Machine locks.** One mechanical part at a time on the machine, across all batches: `mecanique()` takes
+`slots/meca.lock`, then `slots/ci-locale.lock` (the runner hook's lock, below), after the batch lock and before the
+slot, and writes the mark `<pid> <start> partie-mecanique <PREFIX> <step>`; no started process inherits the locks. On a
+shared machine, two batches had played their mechanical parts at the same time, and an e2e test green on its own had
+gone red at the last allowed pass. The e2e ports are `E2E_PORT_A`, `_B`, `_C` (by default `E2E_PORT_BASE`, +1, +2), one
+per lane and per FIN queue.
+
+**Self-hosted runner hook: [`ci-runner/`](ci-runner).** When the same machine carries self-hosted GitHub runners,
+[`debut-job.sh`](ci-runner/debut-job.sh) and [`fin-job.sh`](ci-runner/fin-job.sh) are set as the
+`ACTIONS_RUNNER_HOOK_JOB_STARTED` and `_COMPLETED` hooks (settings in the runner's `.env`: template
+[`runner.example.env`](ci-runner/runner.example.env)). A CI job takes a `run-lot.sh` slot, with the same rules as a
+pass, and only one CI job runs at a time (`slots/ci-locale.lock`). At the end of its wait (`CI_ATTENTE_S`), it starts
+without a slot if memory is left, otherwise it fails with the `CI-LOCALE-RESSOURCES` mark, which the launcher's CI step
+re-runs once. Behind another live CI job, or a live mechanical part of a batch, a batch PR waits up to its job's cap
+(`CI_PLAFONDS_JOBS`, below its `timeout-minutes`) instead of being refused, and after that wait the slot and memory
+delay restarts from the moment the lock was taken. The run of a PR of a batch in progress, started before the launcher
+set the pause label, fails at once (`CI-LOCALE-LOT-EN-COURS`), except during the batch's CI step (`<batch>/.ci-fin`). A
+runner that carries a memory-hungry code analyzer (Sonar's JS/TS analyzer, for instance) may need a higher
+`MemoryHigh` / `MemoryMax` bound than the others for its unit.
 
 ## `cycle-lot`
 
 | Command | Who | Effect |
 |---|---|---|
 | `debut <v> --session-key <key>` | dev, when the human asks | Creates the batch state, cards to Work in progress |
-| `passe <v> --vers <reviewer> --message … [--reel <f>\|aucun\|inchange --motif …] [--contre-relecture <f>]` | dev | End of development or rework: green CI required, real-world evidence at the first review and again at each return to review (`--reel <f>`, or `--reel inchange --motif "<reason>"`), counter-review after a rework, batch back end deployed to preview (when `deploiement_preview` is configured), then review. A short-lane fix skips the preview and the counter-review |
+| `passe <v> --vers <reviewer> --message … [--reel <folder>\|<f>\|aucun\|inchange --motif …] [--contre-relecture <f>]` | dev | End of development or rework: green CI required, real-world evidence at the first review and again at each return to review (`--reel <folder>` of scripted evidence, `--reel <f>`, or `--reel inchange --motif "<reason>"`), counter-review after a rework, batch back end deployed to preview (when `deploiement_preview` is configured), then review. A short-lane fix skips the preview and the counter-review |
 | `verdict <v> --merger\|--a-reprendre --rapport <f> [--bloquants N] [--non-bloquants N] [--cartes-ok …] [--cartes-ko …]` | reviewer | End of review; `--merger` immediately merges the batch PRs; inconsistent verdicts refused; automatic stop at the 5th REWORK |
 | `merge <v> --pr back#N` | reviewer | Guarded merge: head unchanged since the review, green CI, back before front; after a merge refused at the verdict, or in delivery review |
 | `ouvrir-livraison <v> [--sans-reglages "<reason>"]` | dev | The 4 delivery PRs, when the relay could not open them; refused while a human action or a pre-delivery deployment setting is still pending (`--sans-reglages` overrides the settings check, with a reason kept in the log), or while a delivery PR is in conflict with its base (resolution in the message) |
@@ -314,7 +452,7 @@ a Python back and a Node front: [`fin-mecanique-back.txt`](fin-mecanique-back.tx
 | `passe <v> --vers <reviewer> --etape validation-prod --fichier <list>` | dev | List of visual checks in production |
 | `carte-bug <v> --titre … --appli … --gravite … --description-fichier … [--version-cible <v>]` | reviewer | Bug card in the next version (or the given later one), in Not Ready |
 | `carte-report <v> --titre … --appli … --gravite … --description-fichier … [--version-cible <v>]` | reviewer or dev | Point deferred to a later batch, at any step: non-blocking point from the 3rd review, old defect out of scope, leftover decided by the human |
-| `reglage <v> [--ajouter … [--apres-deploiement] [--qui dev\|humain] \| --fait N --preuve … \| --classer N [--apres-deploiement] [--qui …]]` | dev or reviewer | Deployment settings: declared during the batch, required before the delivery PRs open (or, declared `--apres-deploiement`, before production checks); `--classer` reclassifies one; without an option, the list with who sets each one and when |
+| `reglage <v> [--ajouter … [--apres-deploiement \| --observation] [--qui dev\|humain] \| --fait N --preuve … \| --classer N [--apres-deploiement \| --observation] [--qui …]]` | dev or reviewer | Deployment settings: declared during the batch, required before the delivery PRs open (or, declared `--apres-deploiement`, before production checks; a long observation, `--observation`, never blocks); `--classer` reclassifies one; without an option, the list with who sets each one and when |
 | `marges [--ref develop]` | anyone | Longest measured duration of each CI job and capped step over the last green runs, against its `timeout-minutes` |
 | `fin <v> --rapport <f>` | reviewer | Batch delivered and validated |
 | `arret`, `reprise`, `intervention [--avant revue]`, `programmer`, `reveiller` | | Stop and resume, human actions (required before the review with `--avant revue`, before delivery by default), deferred start, manual wake-up |
@@ -381,7 +519,8 @@ as a relay error.
    - after a red CI, the dev diagnoses, fixes through a PR or re-runs, then hands the wait back with `cycle-lot
      attendre-ci --message "<diagnosis>"`; from the 3rd red in a row, the written diagnosis is posted in the thread
      first, and `cycle-lot arret` is only for a decision or an action of the human;
-   - every return to review brings its real-world evidence (`--reel <file>` or `--reel inchange --motif …`), and a
+   - every return to review brings its real-world evidence (`--reel <folder>` of scripted evidence, `--reel <file>` or
+     `--reel inchange --motif …`), and a
      deployment setting that can only be set after the deployment is declared `--apres-deploiement`.
 5. The shared review grid is [`GRILLE-REVUE.md`](GRILLE-REVUE.md), and the arbitration rules
    [`regles-arbitrage.example.md`](regles-arbitrage.example.md), to copy as `regles-arbitrage.md`.
@@ -395,14 +534,21 @@ Linux with user-mode systemd (cgroups v2), Python 3.11 or later (standard librar
 ## Tests
 
 ```
-python3 -I tests/scenario.py     # cycle-lot: full cycle, refusals, nudges, stops, red CI, gateway outage (180 checks)
-bash tests/essai-run-lot.sh      # run-lot.sh end to end, on local git repositories: three lanes, end of batch in
-                                 # script, rework reviewed on its diff (53 checks, ~2 min)
-python3 -I tests/essai-garde-passe.py   # garde-passe.py: what the pass guard refuses and lets through
+python3 -I tests/scenario.py           # cycle-lot: full cycle, refusals, nudges, stops, red CI, gateway outage,
+                                       # scripted evidence, long observations
+bash tests/essai-run-lot.sh            # run-lot.sh end to end, on local git repositories: three lanes, end of batch in
+                                       # script, reworks, CI step, real-world evidence, replay scenario, locks (~7 min)
+systemd-run --user --wait --pipe --quiet --working-directory="$PWD" bash tests/essai-fin-mecanique.sh
+                                       # fin-mecanique.sh: lighter pass, targeted form, sortie2=attente, si-diff=, port=
+                                       # (in a unit: the held-port case tells the engine's unit apart)
+bash tests/essai-cible-tests.sh        # cible-tests.py: test selection, reduced in a rework
+bash tests/essai-run-reel.sh           # run-reel.sh: parallel passes, scripted lists first
+bash tests/essai-debut-job.sh          # ci-runner/debut-job.sh: simulated local CI lock
+python3 -I tests/essai-garde-passe.py  # garde-passe.py: what the pass guard refuses and lets through
 ```
 
-Neither calls a real service: fake `gh`, `openclaw`, `systemctl` and `claude` commands and a fake Trello API share a
-JSON world.
+None calls a real service: fake `gh`, `openclaw`, `systemctl`, `claude` and `curl` commands, a fake evidence launcher
+and a fake Trello API share a JSON world.
 
 ## License
 

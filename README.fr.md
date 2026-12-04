@@ -58,28 +58,43 @@ bloquants aux revues 1 et 2, À REPRENDRE sans bloquant à partir de la 3e revue
 créées pendant la revue. Un point découvert après la 1re revue dans du code inchangé depuis est non bloquant, sauf
 s'il touche la sécurité.
 
-**Avant la revue.** Le premier passage en revue exige les preuves en réel du lot (`passe --reel <fichier>`) : pour
-chaque carte qui dépend d'un service externe (modèle d'IA, base de données hébergée, e-mail, captcha, source de
-données, stockage), la commande ou le parcours joué sur la préproduction et son résultat, ou `--reel aucun`. Une
+**Avant la revue.** Le premier passage en revue exige les preuves en réel du lot : de préférence le dossier des
+rapports des preuves scriptées (`passe --reel <dossier>`, voir « Preuves en réel scriptées » plus bas), sinon un
+fichier (`passe --reel <fichier>`) qui donne, pour chaque carte qui dépend d'un service externe (modèle d'IA, base de
+données hébergée, e-mail, captcha, source de données, stockage), la commande ou le parcours joué sur la préproduction
+et son résultat, ou `--reel aucun`. Un dossier est refusé si un rapport est illisible, rouge (hors quarantaine datée)
+ou joué sur un autre commit que la tête de la PR ; le refus donne alors la commande du rejeu (`run-reel.sh <dossier du
+lot> --deployer`). Les preuves non jouées passent, listées avec leur motif dans le message de passe et dans la
+consigne du relecteur, avec les preuves de classe M et les chemins des rapports : une preuve scriptée verte ne se
+rejoue pas à la main, le relecteur lit son code dans le diff. Une
 intervention de l'humain sans laquelle une carte ne peut pas être vérifiée en réel se déclare avec `intervention
 --ajouter … --avant revue` : la revue est refusée tant qu'elle n'est pas faite, ou que les cartes qui en dépendent ne
 sont pas reportées. Après une correction, `passe` exige le rapport d'une contre-relecture (`--contre-relecture
 <fichier>`) : une passe distincte qui a relu le diff de la reprise avec la grille de revue, avec pour seule question
 ce que la correction casse, oublie ou laisse passer. Quand le premier passage a donné un fichier de preuves, chaque
-retour en revue apporte les siennes : `--reel <fichier>` avec les preuves rejouées sur la tête de la reprise, ou
+retour en revue apporte les siennes : `--reel <dossier|fichier>` avec les preuves rejouées sur la tête de la reprise, ou
 `--reel inchange --motif "<pourquoi la reprise ne touche aucun critère joué en réel>"` (20 caractères au moins). La
 consigne du relecteur cite le fichier, ou le motif à vérifier contre le diff ; un motif faux est un point bloquant. La
 voie courte en est exemptée.
 
-**Jouer les preuves : `run-reel.sh`.** `run-reel.sh <dossier> [<fichier des preuves>]` lance en même temps une passe
-Claude par consigne `step-REEL<suffixe>.md` du dossier (par exemple une pour les tirages réels du back, une pour les
+**Jouer les preuves : `run-reel.sh`.** `run-reel.sh <dossier> [<fichier des preuves>] [--deployer]` joue d'abord, sans
+Claude, les listes scriptées du dossier (`reel-back.txt`, `reel-front.txt`, ou celles d'à côté du script quand le
+`lot.conf` du dossier pose `REEL_FIN_DE_VOIE=1`), dans `REPO_BACK` et `REPO_FRONT` tels qu'ils sont, avec les mêmes
+lignes stables que `run-lot.sh` et les rapports sous `<dossier>/reel-scripte/` (le dossier à donner à `passe --reel`).
+Avec `--deployer`, le dossier est celui du lot, et c'est le rejeu final de `run-lot.sh` qui est joué à la demande
+(`run-lot.sh <dossier> reel-final` : garde « préprod libre », déploiement de la tête du back, rejeu de toutes les
+cartes) : la commande à lancer quand ce rejeu a été reporté, ou après la correction d'un rouge. Ensuite, il lance en
+même temps une passe Claude par consigne `step-REEL<suffixe>.md` du dossier, pour les preuves que le script ne couvre
+pas (classes M et X, preuves pas encore écrites) (par exemple une pour les tirages réels du back, une pour les
 parcours Playwright de la preview), attend qu'elles aient toutes fini, puis ajoute leurs sections, dans l'ordre des
 noms, à la fin du fichier des preuves. Chaque passe n'écrit que sa section (`<dossier>/reel-sections/reel<suffixe>.md`, sous-dossier à part : le lanceur refuse de partir si une section a le chemin du fichier des preuves). Le cadre
 ajouté à chaque consigne demande de lancer en même temps les tirages indépendants. Quand un cache côté serveur
 resservirait un tirage identique, chaque tirage doit être rendu distinct par une donnée d'entrée sans effet sur le
 critère joué (une heure de départ décalée de quelques minutes), au lieu d'attendre l'expiration du cache : trois
 tirages espacés de 31 min derrière un cache de 30 min faisaient une passe d'une heure, presque toute en attente.
-`REEL_PARTAGE` cite les quotas que les passes se partagent. Essai : `bash tests/essai-run-reel.sh`.
+`REEL_PARTAGE` cite les quotas que les passes se partagent. Sortie avec des listes : 1 si une liste est rouge ou une
+passe en échec, sinon 3 si une liste n'a pas pu être jouée (jamais un vert), sinon 0. Essai : `bash
+tests/essai-run-reel.sh`.
 
 **Voie courte.** Après le merge du lot, un correctif qui ne touche que la CI, les tests ou la documentation est reconnu
 à ses fichiers (`motif_voie_courte`, qui comprend les scripts que seule la CI exécute, `scripts/ci/`) : relu sur son diff, sans déploiement de preview ni contre-relecture, hors
@@ -96,7 +111,11 @@ servie) se déclare `--apres-deploiement`, ou se reclasse (`reglage <v> --classe
 n'empêche pas la livraison. `ouvrir-livraison <v> --sans-reglages "<motif>"` passe outre, motif et réglages passés
 outre notés au journal du lot ; le relais ne passe jamais outre. Tous les réglages, ceux d'après déploiement compris,
 doivent être marqués faits avec leur preuve (`reglage <v> --fait N --preuve …`) avant le passage aux validations en
-production, et le relecteur les vérifie en premier.
+production, et le relecteur les vérifie en premier. Une **observation longue** (relevé de 12 ou 24 h, mesure après
+déploiement) se déclare `--observation` (ou se reclasse, `--classer N --observation`) : listée partout, elle ne bloque
+ni l'ouverture des PR de livraison, ni le passage aux validations en production, ni la fin du lot, qui la signalent
+encore ouverte ; elle se prouve quand le relevé est fait. Sur un lot réel, un relevé de 24 h déclaré comme un réglage
+ordinaire a retenu le passage aux validations en production pendant 12 h.
 
 **PR de livraison en conflit.** GitHub ne lance aucune CI de PR sur une PR en conflit avec sa base : le relais
 attendrait en silence, jusqu'au plafond de l'étape, un run qui ne viendra jamais. Le relais lit donc l'état de fusion
@@ -211,6 +230,7 @@ contexte en cache : c'est l'essentiel du coût d'un tour, bien plus que le trava
 ```
 run-lot.sh <dossier-du-lot> pre    # phase PRE seule : études, mesures, questions d'arbitrage
 run-lot.sh <dossier-du-lot> impl   # voies A, B (et C) en parallèle, phase FIN, puis CI des PR du lot
+run-lot.sh <dossier-du-lot> reel-final   # rejeu final des preuves en réel seul (run-reel.sh --deployer)
 ```
 
 Le lanceur tourne dans une unit systemd dont le nom commence par l'identifiant de l'agent (`dev-100-impl`), avec un
@@ -228,12 +248,14 @@ systemd-run --user --unit dev-100-impl --property=MemoryHigh=6G --property=Memor
 | Fichier | Rôle |
 |---|---|
 | `lot.conf` | `VERSION`, `REL` (branche de release), `PREFIX` (préfixe des logs), `REPO_BACK`, `REPO_FRONT`, `LOGS`, et la table `CARTE` (numéro de carte → identifiant Trello) |
-| `etapes.txt` | Une étape par ligne : `<nom> <phase> <repo> <carte\|-> <branche> <base> [opt]`, relu à chaque étape (modifiable à chaud) |
+| `etapes.txt` | Une étape par ligne : `<nom> <phase> <repo> <carte\|-> <branche> <base> [opt] [rejeu]` (options dans n'importe quel ordre), relu à chaque étape (modifiable à chaud) |
 | `step-<nom>.md` | La consigne de l'étape |
 | `card-<n>.md` | Le texte de la carte |
 | `common-back.md`, `common-front.md` | Le cadre commun des passes de chaque application |
 | `arbitrages.md` | Les décisions de l'agent et les réponses de l'humain, jointes à chaque passe |
 | `fin-mecanique-<app>.txt` | Facultatif : la liste propre au lot des commandes de fin de lot, à la place de celle qui est à côté de `fin-mecanique.sh` |
+| `reel-<app>.txt` | Facultatif : la liste propre au lot des preuves en réel scriptées, à la place de celle qui est à côté du lanceur |
+| `etudes/rejeu-<carte>.md` | Le scénario de rejeu d'une carte marquée `rejeu`, écrit en PRE |
 
 **Phases.**
 
@@ -280,8 +302,18 @@ systemd-run --user --unit dev-100-impl --property=MemoryHigh=6G --property=Memor
   du lot entier).
 - **CI** : pendant le lot, une étiquette (`ci-en-pause`) fait sauter les jobs de PR et les runs déjà partis sont
   annulés. Les workflows doivent tester cette étiquette dans le `if:` de leurs jobs de PR. En fin de lot, le lanceur
-  retire l'étiquette, rouvre les PR, attend les verdicts et les écrit dans son journal. Un rouge sans rapport avec le
-  code (tâche Sonar tombée, coupure réseau) est relancé une fois.
+  retire l'étiquette, rouvre les PR, attend les verdicts et les écrit dans son journal. Une seule relance par run,
+  quel que soit le motif : un rouge sans rapport avec le code (`MOTIFS_NON_CODE` : tâche Sonar tombée ou analyseur à
+  court de mémoire, coupure réseau, job refusé par le hook d'un runner auto-hébergé) est relancé une fois ; un run
+  rouge sur des étapes de tests seulement (`CI_ETAPES_TESTS`, jamais `CI_ETAPES_AUTRES` : lint, typage, build…), sur
+  une tête dont la partie mécanique locale était verte, aussi (test instable) : vert à la relance, chaque test rouge du
+  premier essai est noté `INSTABLE <test>` dans le log de chaîne, une ligne au format stable, pour le mettre en
+  quarantaine (`CI_RELANCE_INSTABLE=0` désactive). L'attente des verdicts (`CI_ATTENTE_MAX_S`, 3 h) est prolongée d'une
+  heure à la fois (`CI_PROLONGATION_S`), jusqu'à `CI_ATTENTE_PLAFOND_S` (6 h), tant qu'un job est en cours ou s'est
+  terminé dans l'heure (`CI_PROGRES_S`) ; une dernière lecture des verdicts précède tout « pas de verdict ». Relancer
+  `impl` après « pas de verdict » ne rouvre pas une PR dont la tête n'a pas bougé : le run de l'étape CI précédente est
+  adopté (en cours, en file, vert ; rouge avec `CI_ADOPTER_ROUGE=1`, qui relance ses jobs rouges), au lieu d'être
+  annulé par une réouverture.
 
 **Créneaux.** Au plus `MAX_VOIES` (3) passes Claude Code à la fois sur la machine, tous lots et tous agents confondus
 (verrous `flock` dans `slots/`). Chaque passe exige `SEUIL_MIO` de mémoire disponible au démarrage. Un job lourd d'un
@@ -295,23 +327,132 @@ Réglages de la machine : [`run-lot.example.conf`](run-lot.example.conf), à cop
 **`fin-mecanique.sh`.** `fin-mecanique.sh <back|front> <dépôt> <base> <dossier des journaux> [<liste>]` joue toutes les
 commandes de la liste dans l'ordre, dans le dépôt, même après un rouge (la passe de correction reçoit la liste entière
 d'un coup), et écrit un rapport Markdown sur sa sortie standard ; chaque commande a son journal. Une ligne par
-commande : `<nom> [apres=<nom>] [sortie2=non-joue] | <commande shell>` : `apres=` saute la commande quand celle qui est
-nommée n'est pas verte (e2e après build), `sortie2=non-joue` lit la sortie 2 comme « n'a pas pu tourner » et non comme
-un rouge. Les commandes reçoivent `$W` (workers), `$J` (dossier des journaux), `$T` (dossier temporaire du passage),
-`$BASE`, `$E2E_PORT` et `$VERIF`. `$T` vit sous `MECA_TMP` (par défaut `~/.cache/run-lot/meca`), hors de `/tmp`
-(souvent un petit tmpfs) et hors de tout dépôt git (des tests qui lancent `git ls-files` dans leur dossier temporaire
-verraient le dépôt englobant) : le script refuse de tourner dans un dépôt git, et efface `$T` à la sortie. Il ne part
-pas non plus quand le disque de `$T` a moins de `MECA_DISQUE_MIO` libres (sortie 2 : rien n'est joué), car un disque
-plein donnerait de faux rouges. Chaque commande est plafonnée à `MECA_DELAI_S` secondes. Sortie 0 : tout est vert ;
-1 : au moins un rouge ; 2 : rien n'a pu être joué. Listes d'exemple pour un back Python et un front Node :
-[`fin-mecanique-back.txt`](fin-mecanique-back.txt), [`fin-mecanique-front.txt`](fin-mecanique-front.txt).
+commande : `<nom> [apres=<nom>[,<nom>…]] [sortie2=non-joue|attente] [long] [si-diff=<chemins>] [port=E2E_PORT] |
+<commande shell>`, et des lignes compagnes `<nom> cible-de=<commande longue> [selection=…] | <commande>` :
+- `apres=` saute la commande quand l'une de celles qui sont nommées n'est pas verte (e2e après build) ;
+- `sortie2=non-joue` lit la sortie 2 comme « n'a pas pu tourner » et la compte verte (la CI jugera) ;
+  `sortie2=attente` la lit de même mais ne la compte **jamais** verte : état non joué, motif lu dans son journal, et
+  les commandes `apres=` sur elle sont sautées (préprod qui ne sert pas le bon commit, accès, budget) ;
+- `long` marque une commande longue (suite complète, e2e) : passage allégé et forme ciblée, plus bas ;
+- `si-diff=<chemin>[,<chemin>…]` ne joue la commande que si un fichier du diff du lot (`$BASE...HEAD`) ou, en reprise,
+  de la reprise répond à l'un des chemins (motifs du shell) ; sinon elle compte verte, « sans objet ». Après une
+  correction, une commande `long` verte n'est rejouée que si la correction touche ces chemins ;
+- `port=E2E_PORT` vérifie le port de la commande avant de la jouer : tenu par un processus de l'unité du moteur dont
+  le parent a disparu (serveur d'e2e laissé par une passe précédente du lot), il est arrêté (TERM, puis KILL après
+  `MECA_PORT_KILL_S`), et le rapport le dit ; tenu par autre chose, `MECA_PORT_ESSAIS` nouveaux essais toutes les
+  `MECA_PORT_PAS_S`, puis état non joué, jamais rouge, jamais de passe de correction. Sur un lot réel, des e2e rouges
+  en 0 s pour un port tenu par un serveur orphelin avaient coûté une passe de correction de 47 min pour rien.
+
+Les commandes reçoivent `$W` (workers), `$J` (dossier des journaux), `$T` (dossier temporaire du passage), `$BASE`,
+`$E2E_PORT`, `$VERIF`, et pour une forme ciblée `$CIBLE` (la liste des tests) et `$DEPUIS`. `$T` vit sous `MECA_TMP`
+(par défaut `~/.cache/run-lot/meca`), hors de `/tmp` (souvent un petit tmpfs) et hors de tout dépôt git (des tests qui
+lancent `git ls-files` dans leur dossier temporaire verraient le dépôt englobant) : le script refuse de tourner dans un
+dépôt git, et efface `$T` à la sortie. Il ne part pas non plus quand le disque de `$T` a moins de `MECA_DISQUE_MIO`
+libres (sortie 2 : rien n'est joué), car un disque plein donnerait de faux rouges. Chaque commande est plafonnée à
+`MECA_DELAI_S` secondes. Sortie 0 : tout est vert ; 1 : au moins un rouge ; 2 : rien n'a pu être joué ; 3 : aucun
+rouge, mais au moins une commande non jouée (ni vert ni rouge : le lanceur ne lance pas de passe de correction, et
+l'étape n'est pas notée faite). `MECA_TITRE` remplace le titre du rapport. Listes d'exemple pour un back Python et un
+front Node : [`fin-mecanique-back.txt`](fin-mecanique-back.txt), [`fin-mecanique-front.txt`](fin-mecanique-front.txt).
+
+**Reprise allégée : forme ciblée des commandes longues.** Sur un lot réel, une reprise d'un seul défaut a rejoué trois
+fois la suite complète du back (plus de 65 min chacune) alors que 2 tests rouges étaient connus dès le premier passage.
+Une commande `long` qui a une ligne compagne `cible-de=<nom>` est donc jouée dans sa forme ciblée, sur la liste de
+tests que calcule [`cible-tests.py`](cible-tests.py) :
+- en reprise (`MECA_REPRISE`, posé par le lanceur à chaque passage d'une reprise reconnue) : les tests touchés par le
+  diff de la reprise ; la suite complète n'est jouée qu'une fois, par la CI de fin de reprise ;
+- après une correction, pour une commande longue rouge au passage précédent : ses tests rouges (lus dans son journal)
+  et les tests touchés depuis ; les rouges sont **rejoués seuls d'abord**, et s'il en reste un rouge, la commande
+  s'arrête là : on sait en quelques minutes si la correction tient ;
+- sélection vide : rien n'est lancé (« rien à jouer ») ; hors reprise, une sélection trop large (plus de
+  `MECA_CIBLE_MAX` fichiers de test, 400) ou un fichier de configuration des tests modifié retombe sur la commande
+  complète, dit au rapport. En reprise, jamais de suite complète locale : la sélection est **réduite** par étages
+  entiers sous le plafond (rouges, tests modifiés, importeurs directs, puis de profondeur 2…), le reste est laissé à
+  la CI, et une configuration modifiée donne un avertissement en tête du rapport. Dès qu'un module atteint depuis le
+  point d'entrée de l'application change, la fermeture transitive donne vite plus de la moitié des fichiers de test.
+
+Sélection du back : fichiers `test_*.py` modifiés et leurs importeurs transitifs, par analyse statique des `import`
+(rien du dépôt n'est exécuté) dans les sources (`CIBLE_SOURCES`, `app` par défaut) et `tests/` ; front unitaire :
+`vitest --changed` choisit lui-même, la liste ne porte que les rouges ; e2e : fichiers e2e modifiés (`CIBLE_E2E_DOSSIER`,
+`CIBLE_E2E_SUFFIXE`) et rouges, si le lanceur des e2e (`CIBLE_E2E_LANCEUR`) lit `E2E_FICHIERS`. Le premier passage
+d'un lot qui n'est pas une reprise ne change pas. `MECA_CIBLE=0` revient aux commandes complètes,
+`MECA_REPRISE_COMPLETE=1` au repli complet en reprise. Le log de chaîne dit en une ligne ce qui a été joué
+(« commandes longues : tests ciblée : 3 fichiers, 2 tests rouges »).
+
+**Preuves en réel scriptées.** Une preuve en réel (un critère qui dépend d'un service externe, joué sur la
+préproduction) s'écrit avec la carte, par la passe de la carte, dans le dossier des preuves du dépôt
+(`REEL_PREUVES_DOSSIER`, `tests/reel` par défaut), et se joue en script. Sur un lot réel, les premières preuves du back
+avaient tourné 11 h après la fin de la voie, et la plupart des défauts trouvés en réel relevaient de preuves
+scriptables, au prix de trois reprises. Classes : **S**, scriptable et déterministe ; **T**, scriptable mais
+dépendante d'une situation réelle (elle vérifie sa situation en tête, et, absente, se dit « non jouée ») ; **M**,
+jugement d'un modèle ou d'un humain (la structure se scripte, le jugement reste au relecteur) ; **X**, non
+automatisable (à l'œil, en revue ou en production).
+
+Les listes [`reel-back.txt`](reel-back.txt) et [`reel-front.txt`](reel-front.txt) (exemples : à remplacer par les
+lanceurs de votre application) sont jouées par `fin-mecanique.sh` : attente du commit servi par la préproduction, puis
+lanceur des preuves, en `sortie2=attente`. Contrat d'un lanceur : sortie 0 vert, 1 au moins une preuve rouge, 2 « n'a
+pas pu tourner » avec le motif en première ligne ; il écrit `rapport.md` et `rapport.json` (format : en-tête de
+[`reel-bilan.py`](reel-bilan.py)) dans `$J`. Le chemin du fichier d'accès (`REEL_ACCES`) passe aux lanceurs, jamais son
+contenu ; une passe Claude ne le lit jamais. Les variables nommées par `REEL_EXPORTS` (comptes de test) sont exportées
+depuis `lot.conf`.
+
+Avec `REEL_FIN_DE_VOIE=1` dans `lot.conf` (défaut 0 : rien ne change), `run-lot.sh impl` :
+1. **à la fin des voies**, avant la FIN : garde « préprod libre » (un autre cycle de `CYCLES` en `deploiement-revue`,
+   `revue` ou `validation-prod` : preuves reportées après la FIN, sans bloquer le lot) ; déploiement de la branche back
+   du lot (`gh workflow run $REEL_DEPLOIEMENT_WORKFLOW --ref <branche> -f $REEL_DEPLOIEMENT_ENTREE=true`, branches
+   `REEL_BRANCHES_ADMISES` seulement, une fois par tête, sauté quand la route de santé `REEL_SANTE` sert déjà la tête ;
+   sans étape back, le front se joue contre le commit servi) ; listes back puis front, jamais pendant une partie
+   mécanique ; le front attend un créneau libre. Un côté rouge reçoit une passe de correction (code ou preuve, sans
+   jamais affaiblir le critère), puis nouveau déploiement et rejeu des seules cartes rouges, `MAX_TOURS_REEL` tours ;
+   un non joué ne reçoit jamais de passe. Une ligne stable par côté et par tour : `REEL : <app> : vert|rouge|non joué,
+   tour <n>, commit <sha>, <k> preuves, <r> rouges, <j> non jouées, rapport <chemin>` ;
+2. **après une CI de fin de lot verte des deux côtés** : rejeu final de toutes les cartes sur les têtes finales, sans
+   passe de correction, sous `<LOGS>/<PREFIX>-reel/final/`. Dernière ligne du log de chaîne : `REEL : dossier pour
+   cycle-lot passe --reel : <chemin>` ; ou `REEL : final rouge …` (sortie en échec, la main revient à l'agent comme
+   après une CI rouge) ; ou `REEL : final reporté …` suivi de la commande exacte (`run-reel.sh <lot> --deployer`) ; ou
+   `REEL : pas de rejeu final : CI de fin de lot pas verte …`. L'agent ne déploie ni ne rejoue à la main.
+
+La grille de revue a une famille « Preuve qui ne prouve pas son critère » : une preuve verte ne se rejoue pas, son code
+se relit dans le diff.
+
+**Scénario de rejeu.** Une carte qui touche une partie du code jugée sur la durée (ingestion de données, traitement en
+flux, ordonnancement) est marquée `rejeu` dans `etapes.txt`. Son scénario s'écrit en PRE, avant son premier commit,
+dans `<lot>/etudes/rejeu-<carte>.md` : les données enregistrées à rejouer, les événements ajoutés (décalage, panne,
+redémarrage), le critère qui doit passer à chaque pas, et la tête actuelle sur laquelle il doit rougir si la carte
+corrige un défaut. Le cadre de la passe PRE nomme les cartes marquées ; `impl` refuse de démarrer sans ce fichier non
+vide, en nommant la carte ; la passe de la carte reçoit son scénario, qui devient un cas du banc de rejeu du dépôt
+(`REJEU_BANC`), jamais un nouveau banc écrit à la main. La base et la tête se comparent à graine égale (la graine de
+référence du banc, s'il en a une). En fin de lot, le rejeu complet est une commande `long si-diff=<chemins surveillés>`
+de la liste du back (exemple dans [`fin-mecanique-back.txt`](fin-mecanique-back.txt)) : il n'est joué que si le diff
+touche ces chemins. La revue vérifie trois choses ([`GRILLE-REVUE.md`](GRILLE-REVUE.md), « Scénario de rejeu »). Sur un
+lot réel, de tels défauts ne se voyaient en réel qu'au bout de 4 à 12 h d'observation, au prix de trois reprises.
+
+**Verrous de la machine.** Une partie mécanique à la fois sur la machine, tous lots confondus : `mecanique()` prend
+`slots/meca.lock`, puis `slots/ci-locale.lock` (celui du hook des runners, plus bas), après le verrou du lot et avant le
+créneau, et écrit la marque `<pid> <début> partie-mecanique <PREFIX> <étape>` ; aucun processus lancé n'hérite des
+verrous. Sur une machine partagée, deux lots avaient joué leur partie mécanique en même temps, et un e2e vert seul
+avait rougi au dernier passage permis. Les ports des e2e sont `E2E_PORT_A`, `_B`, `_C` (par défaut `E2E_PORT_BASE`,
++1, +2), un par voie et par file de FIN.
+
+**Hook des runners auto-hébergés : [`ci-runner/`](ci-runner).** Quand la même machine porte des runners GitHub
+auto-hébergés, [`debut-job.sh`](ci-runner/debut-job.sh) et [`fin-job.sh`](ci-runner/fin-job.sh) se posent en hooks
+`ACTIONS_RUNNER_HOOK_JOB_STARTED` et `_COMPLETED` (réglages dans le `.env` du runner : modèle
+[`runner.example.env`](ci-runner/runner.example.env)). Un job de CI prend un créneau de `run-lot.sh`, avec les mêmes
+règles qu'une passe, et un seul job de CI tourne à la fois (`slots/ci-locale.lock`). Au bout de son attente
+(`CI_ATTENTE_S`), il part sans créneau s'il reste de la mémoire, sinon il échoue avec la marque `CI-LOCALE-RESSOURCES`,
+que l'étape CI du lanceur relance une fois. Derrière un autre job de CI vivant, ou une partie mécanique de lot vivante,
+une PR de lot attend jusqu'au plafond de son job (`CI_PLAFONDS_JOBS`, sous son `timeout-minutes`) au lieu d'être
+refusée, et après cette attente, le délai des créneaux et de la mémoire repart de la prise du verrou. Le run d'une PR
+d'un lot en cours, parti avant que le lanceur ne pose l'étiquette de pause, échoue aussitôt
+(`CI-LOCALE-LOT-EN-COURS`), sauf pendant l'étape CI du lot (`<lot>/.ci-fin`). Un runner qui porte un analyseur de code
+gourmand en mémoire (l'analyseur JS/TS de Sonar, par exemple) peut demander une borne `MemoryHigh` / `MemoryMax` plus
+haute que les autres pour son unit.
 
 ## `cycle-lot`
 
 | Commande | Qui | Effet |
 |---|---|---|
 | `debut <v> --session-key <clé>` | dev, sur demande de l'humain | Crée l'état du lot, cartes en Work in progress |
-| `passe <v> --vers <relecteur> --message … [--reel <f>\|aucun\|inchange --motif …] [--contre-relecture <f>]` | dev | Fin du dev ou d'une correction : CI verte exigée, preuves en réel à la 1re revue et de nouveau à chaque retour en revue (`--reel <f>`, ou `--reel inchange --motif "<motif>"`), contre-relecture après une correction, back du lot déployé sur la preview (si `deploiement_preview` est configuré), puis revue. Un correctif en voie courte se passe de preview et de contre-relecture |
+| `passe <v> --vers <relecteur> --message … [--reel <dossier>\|<f>\|aucun\|inchange --motif …] [--contre-relecture <f>]` | dev | Fin du dev ou d'une correction : CI verte exigée, preuves en réel à la 1re revue et de nouveau à chaque retour en revue (`--reel <dossier>` des preuves scriptées, `--reel <f>`, ou `--reel inchange --motif "<motif>"`), contre-relecture après une correction, back du lot déployé sur la preview (si `deploiement_preview` est configuré), puis revue. Un correctif en voie courte se passe de preview et de contre-relecture |
 | `verdict <v> --merger\|--a-reprendre --rapport <f> [--bloquants N] [--non-bloquants N] [--cartes-ok …] [--cartes-ko …]` | relecteur | Fin de revue ; `--merger` merge aussitôt les PR du lot ; verdicts incohérents refusés ; arrêt automatique au 5e À REPRENDRE |
 | `merge <v> --pr back#N` | relecteur | Merge gardé : tête inchangée depuis la revue, CI verte, back avant front ; après un merge refusé au verdict, ou en revue de livraison |
 | `ouvrir-livraison <v> [--sans-reglages "<motif>"]` | dev | Les 4 PR de livraison, quand le relais n'a pas pu les ouvrir ; refusé tant qu'une intervention de l'humain ou un réglage de déploiement d'avant livraison reste à faire (`--sans-reglages` passe outre le contrôle des réglages, avec un motif gardé au journal), ou qu'une PR de livraison est en conflit avec sa base (résolution dans le message) |
@@ -319,7 +460,7 @@ plein donnerait de faux rouges. Chaque commande est plafonnée à `MECA_DELAI_S`
 | `passe <v> --vers <relecteur> --etape validation-prod --fichier <liste>` | dev | Liste des validations visuelles en production |
 | `carte-bug <v> --titre … --appli … --gravite … --description-fichier … [--version-cible <v>]` | relecteur | Carte de bug dans la version suivante (ou celle donnée, postérieure), en Not Ready |
 | `carte-report <v> --titre … --appli … --gravite … --description-fichier … [--version-cible <v>]` | relecteur ou dev | Point reporté à un lot suivant, à toute étape : non bloquant à partir de la 3e revue, défaut ancien hors périmètre, reste décidé par l'humain |
-| `reglage <v> [--ajouter … [--apres-deploiement] [--qui dev\|humain] \| --fait N --preuve … \| --classer N [--apres-deploiement] [--qui …]]` | dev ou relecteur | Réglages de déploiement : déclarés pendant le lot, exigés avant l'ouverture des PR de livraison (ou, déclarés `--apres-deploiement`, avant les validations en production) ; `--classer` en reclasse un ; sans option, la liste avec qui pose chacun et quand |
+| `reglage <v> [--ajouter … [--apres-deploiement \| --observation] [--qui dev\|humain] \| --fait N --preuve … \| --classer N [--apres-deploiement \| --observation] [--qui …]]` | dev ou relecteur | Réglages de déploiement : déclarés pendant le lot, exigés avant l'ouverture des PR de livraison (ou, déclarés `--apres-deploiement`, avant les validations en production ; une observation longue, `--observation`, n'est jamais bloquante) ; `--classer` en reclasse un ; sans option, la liste avec qui pose chacun et quand |
 | `marges [--ref develop]` | tous | Plus longue durée mesurée de chaque job et de chaque étape plafonnée de la CI sur les derniers runs verts, face à son `timeout-minutes` |
 | `fin <v> --rapport <f>` | relecteur | Lot livré et validé |
 | `arret`, `reprise`, `intervention [--avant revue]`, `programmer`, `reveiller` | | Arrêt et reprise, interventions de l'humain (exigées avant la revue avec `--avant revue`, avant la livraison par défaut), lancement différé, réveil manuel |
@@ -386,7 +527,8 @@ comme une erreur du relais.
    - après une CI rouge, le dev diagnostique, corrige par une PR ou relance, puis rend l'attente avec `cycle-lot
      attendre-ci --message "<diagnostic>"` ; à partir du 3e rouge de suite, le diagnostic écrit est d'abord posté dans
      le fil, et `cycle-lot arret` ne sert que pour une décision ou une action de l'humain ;
-   - chaque retour en revue apporte ses preuves en réel (`--reel <fichier>` ou `--reel inchange --motif …`), et un
+   - chaque retour en revue apporte ses preuves en réel (`--reel <dossier>` des preuves scriptées, `--reel <fichier>`
+     ou `--reel inchange --motif …`), et un
      réglage de déploiement qui ne peut se poser qu'après le déploiement se déclare `--apres-deploiement`.
 5. La grille de revue commune est [`GRILLE-REVUE.md`](GRILLE-REVUE.md), et les règles d'arbitrage
    [`regles-arbitrage.example.md`](regles-arbitrage.example.md), à copier en `regles-arbitrage.md`.
@@ -400,14 +542,21 @@ Slack pour `cycle-lot`. Les deux dépôts suivent un flux `develop` / `release/<
 ## Tests
 
 ```
-python3 -I tests/scenario.py     # cycle-lot : cycle complet, refus, relances, arrêts, CI rouge, panne du gateway (180 vérifications)
-bash tests/essai-run-lot.sh      # run-lot.sh de bout en bout, sur des dépôts git locaux : trois voies, fin de lot en
-                                 # script, reprise relue sur son diff (53 vérifications, ~2 min)
-python3 -I tests/essai-garde-passe.py   # garde-passe.py : ce que le garde des passes refuse et laisse passer
+python3 -I tests/scenario.py           # cycle-lot : cycle complet, refus, relances, arrêts, CI rouge, panne du gateway,
+                                       # preuves scriptées, observations longues
+bash tests/essai-run-lot.sh            # run-lot.sh de bout en bout, sur des dépôts git locaux : trois voies, fin de lot
+                                       # en script, reprises, étape CI, preuves en réel, scénario de rejeu, verrous (~7 min)
+systemd-run --user --wait --pipe --quiet --working-directory="$PWD" bash tests/essai-fin-mecanique.sh
+                                       # fin-mecanique.sh : passage allégé, forme ciblée, sortie2=attente, si-diff=, port=
+                                       # (dans une unit : le cas du port tenu distingue l'unité du moteur)
+bash tests/essai-cible-tests.sh        # cible-tests.py : sélection des tests, réduite en reprise
+bash tests/essai-run-reel.sh           # run-reel.sh : passes parallèles, listes scriptées d'abord
+bash tests/essai-debut-job.sh          # ci-runner/debut-job.sh : verrou de la CI locale simulé
+python3 -I tests/essai-garde-passe.py  # garde-passe.py : ce que le garde des passes refuse et laisse passer
 ```
 
-Aucun des deux n'appelle un vrai service : de faux `gh`, `openclaw`, `systemctl`, `claude` et une fausse API Trello
-tiennent un monde en JSON.
+Aucun n'appelle un vrai service : de faux `gh`, `openclaw`, `systemctl`, `claude`, `curl`, un faux lanceur de preuves
+et une fausse API Trello tiennent un monde en JSON.
 
 ## Licence
 
