@@ -1,0 +1,13 @@
+# Preuves en réel du back, jouées par fin-mecanique.sh (format : son en-tête) dans le dépôt back, à la tête de la branche
+# du lot. Exemple : remplacer les deux commandes par les lanceurs de preuves de votre application. Un lot peut poser sa
+# propre liste dans <lot>/reel-back.txt.
+# Contrat d'un lanceur : sortie 0 tout est vert, 1 au moins une preuve rouge, 2 « n'a pas pu tourner » (commit servi
+# différent, accès, cible, budget) avec le motif en première ligne de sa sortie (`motif : prealable/commit : …`) ; une
+# commande sortie 2 n'est jamais verte, et celles qui en dépendent (apres=) sont sautées. Le lanceur des preuves écrit
+# rapport.md (lisible) et rapport.json dans $J (format : en-tête de reel-bilan.py), et ses pièces sous $J/pieces/.
+# Variables posées par run-lot.sh (ou run-reel.sh) : REEL_CIBLE, REEL_BACK_URL, REEL_CARTES (cartes à prouver, séparées
+# par des virgules ; vide = toutes les preuves du dépôt), REEL_ACCES (chemin du fichier d'accès, lu par le lanceur seul :
+# aucune valeur n'en passe ici), REEL_DELAI_S (attente du commit servi, 900 s par défaut) ; $J = dossier de ce côté ;
+# un budget partagé avec le front peut se tenir dans $J/../budget.json.
+deploiement sortie2=attente | ./scripts/reel/attendre-commit --url "$REEL_BACK_URL" --commit "$(git rev-parse HEAD)" --delai "${REEL_DELAI_S:-900}"
+reel-back apres=deploiement sortie2=attente | ./scripts/reel/lancer --cible "$REEL_CIBLE" --url "$REEL_BACK_URL" --commit "$(git rev-parse HEAD)" --cartes "$REEL_CARTES" --dossier "$J"

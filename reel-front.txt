@@ -1,0 +1,10 @@
+# Preuves en réel du front, jouées par fin-mecanique.sh (format : son en-tête) dans le dépôt front, à la tête de la
+# branche du lot. Exemple : remplacer les deux commandes par les lanceurs de preuves de votre application (même contrat
+# que reel-back.txt). Un lot peut poser sa propre liste dans <lot>/reel-front.txt.
+# Variables posées par run-lot.sh (ou run-reel.sh) : REEL_CIBLE, REEL_FRONT_URL (adresse de la branche du lot chez
+# l'hébergeur du front), REEL_BACK_URL, REEL_COMMIT_BACK (commit que le back doit servir : tête déployée de la branche
+# back du lot, ou celui que rend la route de santé du back quand le lot n'a pas d'étape back), REEL_CARTES, REEL_ACCES
+# (chemin seulement), REEL_DELAI_S ; $J = dossier de ce côté (journaux, rapport.md, rapport.json, pieces/).
+# Un lanceur qui écrit ses lectures d'abord peut écrire son motif en dernière ligne (`motif : …`).
+servi sortie2=attente | ./scripts/reel/attendre-preview --url "$REEL_FRONT_URL" --commit "$(git rev-parse HEAD)" --back "$REEL_BACK_URL" --commit-back "$REEL_COMMIT_BACK" --delai "${REEL_DELAI_S:-900}"
+reel-front apres=servi sortie2=attente | ./scripts/reel/lancer --cible "$REEL_CIBLE" --url "$REEL_FRONT_URL" --back "$REEL_BACK_URL" --commit "$(git rev-parse HEAD)" --commit-back "$REEL_COMMIT_BACK" --cartes "$REEL_CARTES" --dossier "$J"

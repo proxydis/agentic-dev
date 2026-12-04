@@ -1309,6 +1309,144 @@ verifier(etat("2.1.2")["etape"] == "revue" and "Revue n° 3" in msg and "Preuves
          and "libellé du bouton de la carte 2" in msg and str(reel3) in msg,
          "3e revue : la consigne du relecteur cite le motif du dev et les preuves de référence, à vérifier contre le diff")
 
+print("30. preuves en réel scriptées : --reel <dossier> des rapports des lanceurs")
+F13 = FIL.replace("000100", "001300")
+nouveau_lot("1.1.3", 883, 983)
+lancer("debut", "1.1.3", "--session-key", F13, par="dev")
+SB, SF = "featback1.1.3".ljust(40, "0"), "featfront1.1.3".ljust(40, "0")
+
+
+def rapport_reel(d, cote, commit, preuves, verdict=None, brut=None):
+    (d / cote).mkdir(parents=True, exist_ok=True)
+    v = verdict or ("rouge" if any(x["verdict"] == "rouge" and not x.get("quarantaine") for x in preuves) else "vert")
+    (d / cote / "rapport.json").write_text(brut if brut is not None else json.dumps(
+        {"app": cote, "commit_servi": commit, "verdict": v, "preuves": preuves}))
+    (d / cote / "rapport.md").write_text(f"## Preuves en réel : {cote}, cible preprod\n")
+
+
+def pv(carte, ident, verdict="vert", classe="S", motif=None, **kw):
+    return {"carte": carte, "id": ident, "critere": f"critère {ident}", "classe": classe, "verdict": verdict,
+            "motif": motif, **kw}
+
+
+dr = TMP / "reel113"
+dr.mkdir()
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), par="dev", attendu=2)
+verifier("ni back/rapport.json ni front/rapport.json" in out and etat("1.1.3")["etape"] == "dev", "dossier sans rapport : refusé")
+rapport_reel(dr, "back", SB, [], brut="{pas du json")
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), par="dev", attendu=2)
+verifier("rapport illisible" in out and str(dr / "back" / "rapport.json") in out, "rapport illisible : refusé")
+rapport_reel(dr, "back", SB, [pv(52, "B59", "rouge"), pv(52, "B58")])
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), par="dev", attendu=2)
+verifier("back : verdict ROUGE, 1 preuve(s) rouge(s) : B59 (carte 52)" in out and etat("1.1.3")["etape"] == "dev",
+         "verdict rouge : refusé, preuves rouges nommées")
+rapport_reel(dr, "back", "0123456789abcdef", [pv(52, "B58")])
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), par="dev", attendu=2)
+verifier("back : commit servi 0123456789ab, tête de la PR featback1.1." in out and "autre version" in out,
+         "commit servi qui n'est pas la tête de la PR : refusé")
+verifier(f"`{OUTIL.parent / 'run-reel.sh'} <dossier du lot> --deployer`" in out and "REEL : dossier pour cycle-lot passe --reel" in out,
+         "refus pour un autre commit : commande exacte du rejeu (run-reel.sh … --deployer), dossier à donner ensuite")
+modifier_etat("1.1.3", lambda e: e.update(dossier_lot="/tmp/lot113"))
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), par="dev", attendu=2)
+verifier(f"`{OUTIL.parent / 'run-reel.sh'} /tmp/lot113 --deployer`" in out, "commande du rejeu : dossier du lot de l'état du cycle")
+rapport_reel(dr, "back", SB, [pv(52, "B59", "rouge")])
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), par="dev", attendu=2)
+verifier("verdict ROUGE" in out and "--deployer" not in out, "rouge seul, même commit : pas de commande de rejeu proposée")
+modifier_etat("1.1.3", lambda e: e.update(dossier_lot=None))
+rapport_reel(dr, "back", SB, [pv(52, "B58"), pv(19, "B20", "non_joue", "T", "situation_absente"), pv(36, "B22", classe="M")])
+rapport_reel(dr, "front", SF[:8], [pv(9, "F60"), pv(9, "F62", "rouge", quarantaine="2099-01-01")])
+cles_avant = list(etat("1.1.3").keys())
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--reel", str(dr), "--message", "lot fini", par="dev")
+e = etat("1.1.3")
+verifier(e["etape"] == "deploiement-revue" and e["preuves_reel"] == str(dr.resolve())
+         and [x["id"] for x in e["reel_scripte"]["non_jouees"]] == ["B20"] and [x["id"] for x in e["reel_scripte"]["classe_m"]] == ["B22"],
+         "rapports verts sur la tête des PR : accepté (quarantaine datée du front comprise), non jouées et classe M notées")
+verifier("Non jouées, listées à Relecteur : back B20 (carte 19, classe T) : situation_absente" in out
+         and "Preuves en réel non jouées (motif) : back B20 (carte 19, classe T) : situation_absente" in e["dernier_message"]["texte"],
+         "non jouées listées dans le message de passe")
+verifier(list(e.keys())[:len(cles_avant)] == cles_avant and "reel_scripte" in list(e.keys())[len(cles_avant):],
+         "etat.json : clés d'avant à leur place, ajout en fin d'objet")
+monde(lambda m: [r.update(status="completed", conclusion="success") for r in m["runs"]["back"]
+                 if r["event"] == "workflow_dispatch" and r["headBranch"] == "feat/1.1.3-lot"])
+lancer("veille")
+modifier_etat("1.1.3", lambda e: e["attente"]["deploiement"].update(vert_a=il_y_a(11)))
+lancer("veille")
+msg = derniers_reveils()[0]["message"]
+verifier(etat("1.1.3")["etape"] == "revue" and str(dr.resolve() / "back" / "rapport.md") in msg
+         and str(dr.resolve() / "front" / "rapport.md") in msg and "commit servi featback1.1" in msg
+         and "ne se rejoue pas à la main : tu lis son code dans le diff" in msg and "ne prouve pas son critère" in msg,
+         "consigne du relecteur : chemins des rapports, commits servis, règle de lecture des preuves scriptées")
+verifier("Preuves NON JOUÉES" in msg and "back B20 (carte 19, classe T) : situation_absente" in msg
+         and "classe M" in msg and "back B22 (carte 36, classe M)" in msg, "consigne du relecteur : non jouées (motif) et classe M")
+# retour en revue : dossier rejoué sur la tête de la reprise
+SB2 = "featback1.1.3b".ljust(40, "0")
+monde(lambda m: m["prs"]["back"]["883"].update(headRefOid=SB2) or m["runs"]["back"].append(
+    run("back", 2883, SB2, "pull_request", "feat/1.1.3-lot", jobs={"quality": "success", "integration": "success"})))
+modifier_etat("1.1.3", lambda e: e.update(etape="correction", tour="dev", aller_retours=1, rapports=[
+    {"heure": il_y_a(30), "fichier": str(rap), "verdict": "a-reprendre", "aller_retour": 1,
+     "tetes": {"back#883": SB, "front#983": SF}}]))
+dr2 = TMP / "reel113-r1"
+rapport_reel(dr2, "back", SB, [pv(52, "B58")])
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--contre-relecture", str(cr), "--reel", str(dr2), par="dev", attendu=2)
+verifier("back : commit servi featback1.1." in out and "autre version" in out and "front" not in out.split("refusées")[1].split("Une preuve")[0]
+         and etat("1.1.3")["etape"] == "correction", "reprise : preuves de la tête d'avant refusées")
+rapport_reel(dr2, "back", SB2, [pv(52, "B58"), pv(37, "B13", "non_joue", "X", "prealable/acces")])
+rapport_reel(dr2, "front", SF, [pv(9, "F60")])
+lancer("passe", "1.1.3", "--vers", "relecteur", "--contre-relecture", str(cr), "--reel", str(dr2), par="dev")
+p = etat("1.1.3")["preuves_reel_reprises"][-1]
+verifier(p["fichier"] == str(dr2.resolve()) and list(p.keys())[-1] == "scripte" and p["scripte"]["non_jouees"][0]["id"] == "B13",
+         "reprise : dossier noté, résumé en fin d'objet")
+monde(lambda m: [r.update(status="completed", conclusion="success") for r in m["runs"]["back"]
+                 if r["event"] == "workflow_dispatch" and r["headBranch"] == "feat/1.1.3-lot"])
+lancer("veille")
+modifier_etat("1.1.3", lambda e: e["attente"]["deploiement"].update(vert_a=il_y_a(11)))
+lancer("veille")
+msg = derniers_reveils()[0]["message"]
+verifier("Preuves en réel rejouées par Dev sur la tête de la reprise" in msg and str(dr2.resolve() / "back" / "rapport.md") in msg
+         and "back B13 (carte 37, classe X) : prealable/acces" in msg, "revue de correction : rapports et non jouées de la reprise")
+
+print("31. réglages d'observation (relevé de 24 h) : listés partout, jamais bloquants")
+lancer("reglage", "1.1.3", "--ajouter", "relevé mémoire de 24 h de back de production", "--observation", par="dev")
+lancer("reglage", "1.1.3", "--ajouter", "taux d'erreur du proxy après 12 h", par="relecteur")
+lancer("reglage", "1.1.3", "--classer", "2", "--observation", par="dev")
+e = etat("1.1.3")
+verifier([g.get("observation") for g in e["reglages"]] == [True, True] and list(e["reglages"][0].keys())[-1] == "observation",
+         "--observation et --classer N --observation : notés en fin d'objet")
+out = lancer("reglage", "1.1.3", par="dev")
+verifier(out.count("observation longue, non bloquante") == 2, "liste des réglages : observations nommées")
+modifier_etat("1.1.3", lambda e: e.update(etape="livraison", tour="dev", attente=None))
+out = lancer("ouvrir-livraison", "1.1.3", par="dev")
+verifier(etat("1.1.3")["etape"] == "ci-livraison" and "réglage" not in out, "ouvrir-livraison : les observations ne bloquent pas")
+lancer("reglage", "1.1.3", "--ajouter", "lancer publier-donnees.yml sur master", "--apres-deploiement", par="dev")
+modifier_etat("1.1.3", lambda e: e.update(etape="liste-validation", tour="dev", attente=None, seq=e["seq"] + 1))
+lancer("reveiller", "1.1.3", "--agent", "dev", par="dev")
+lancer("veille")
+msg = derniers_reveils()[0]["message"]
+verifier("AVANT de passer la main" in msg and "3. lancer publier-donnees.yml" in msg
+         and "Observations longues en cours (NON bloquantes" in msg and "1. relevé mémoire de 24 h" in msg
+         and msg.index("3. lancer publier-donnees") < msg.index("Observations longues"),
+         "consigne de liste-validation : réglage à poser d'un côté, observations non bloquantes de l'autre")
+liste = TMP / "validations113.md"
+liste.write_text("1. carte 1 en production")
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--etape", "validation-prod", "--fichier", str(liste), par="dev", attendu=2)
+verifier("réglages de déploiement encore ouverts : 3. lancer publier-donnees" in out and "relevé mémoire" not in out,
+         "validation-prod : seul le réglage ordinaire bloque")
+lancer("reglage", "1.1.3", "--fait", "3", "--preuve", "run 77 vert", par="dev")
+out = lancer("passe", "1.1.3", "--vers", "relecteur", "--etape", "validation-prod", "--fichier", str(liste), par="dev")
+verifier(etat("1.1.3")["etape"] == "validation-prod" and "Observations longues encore ouvertes" in out and "relevé mémoire" in out,
+         "validation-prod : passage accepté, observations ouvertes signalées")
+lancer("veille")
+msg = derniers_reveils()[0]["message"]
+verifier("1. relevé mémoire de 24 h de back de production (observation en cours, non bloquante)" in msg
+         and "3. lancer publier-donnees.yml sur master (preuve de Dev : run 77 vert)" in msg,
+         "consigne de validation-prod : observation en cours dite non bloquante")
+out = lancer("fin", "1.1.3", "--rapport", str(rap), par="relecteur")
+verifier(etat("1.1.3")["etape"] == "livre" and "Observations longues encore ouvertes" in out and "taux d'erreur" in out
+         and "observations longues encore ouvertes" in (TMP / "cycles" / "1.1.3" / "journal.log").read_text(),
+         "fin : lot livré, observations encore ouvertes signalées (sortie et journal)")
+lancer("reglage", "1.1.3", "--fait", "1", "--preuve", "24 h : 1,9 Gio au plus, aucun oom_kill", par="dev")
+verifier(etat("1.1.3")["reglages"][0]["fait"], "observation prouvée après la livraison")
+
 print("13. aucune commande d'agent n'a tenté de réveil direct")
 verifier(not monde().get("refus_exec"), "aucun `gateway call agent` depuis l'exec d'un agent")
 

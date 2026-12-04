@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# Faux `curl` pour l'essai de run-lot.sh : l'API Trello des cartes, seul usage de curl dans run-lot.sh. La liste de
+# Faux `curl` pour l'essai de run-lot.sh : l'API Trello des cartes et le /health du back des preuves en réel. La liste de
 # chaque carte est dans $TRELLO_ETAT/<id> : GET la rend (fields=idList), PUT la change (idList=…) et répond 200.
 url=${*: -1}
+# /health du back visé par les preuves en réel : commit lu dans $REEL_SANTE_FICHIER (écrit par le faux gh à
+# chaque déploiement : la préprod simulée), sinon dans $REEL_SANTE_COMMIT
+case $url in */health)
+  sante=${REEL_SANTE_COMMIT:-}
+  [ -n "${REEL_SANTE_FICHIER:-}" ] && [ -s "$REEL_SANTE_FICHIER" ] && sante=$(cat "$REEL_SANTE_FICHIER")
+  [ -n "$sante" ] || exit 22; printf '{"commit":"%s","version":"1.0.0"}' "$sante"; exit 0 ;; esac
 id=$(sed -n 's#.*/cards/\([A-Za-z0-9]*\)?.*#\1#p' <<<"$url")
 case " $* " in
   *" PUT "*) sed -n 's#.*[?&]idList=\([0-9a-f]*\).*#\1#p' <<<"$url" >"$TRELLO_ETAT/$id"; printf 200 ;;

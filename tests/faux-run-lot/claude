@@ -25,6 +25,8 @@ def git(*args):
 m = re.search(r"ajoute le fichier (\S+)\.", prompt)
 if m:
     nom = m.group(1)
+    if os.path.dirname(nom):  # « ajoute le fichier tests/test_r2.py » : le dossier peut manquer
+        os.makedirs(os.path.dirname(nom), exist_ok=True)
     with open(nom, "w") as f:
         f.write(f"{nom}\n")
     git("add", nom)

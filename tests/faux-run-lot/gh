@@ -1,12 +1,31 @@
 #!/usr/bin/env python3
 """Faux `gh` pour l'essai de run-lot.sh : les PR ouvertes par le faux claude, leurs étiquettes, et un run vert par
-PR rouverte en fin de lot. Le dépôt est celui du dossier courant (run-lot.sh lance gh depuis chaque dépôt)."""
+PR rouverte en fin de lot. Le dépôt est celui du dossier courant (run-lot.sh lance gh depuis chaque dépôt).
+
+Runs scénarisés (étape CI) : si GH_CI désigne un fichier JSON {"<dépôt>": [essai, essai…]}, le run créé à
+la réouverture de la PR de ce dépôt suit ces essais ; chaque `gh run rerun` passe au suivant (le dernier reste). Un
+essai : {"conclusion": "failure", "jobs": {"<job>": "failure"}, "log": "<sortie de --log-failed>"}. Les `--jq` des
+commandes scénarisées passent par le vrai jq.
+
+Runs en cours (étape CI : adoption et prolongation) : un essai peut porter "status" ("in_progress",
+"queued" ; défaut "completed"), "fini_apres_s" (le run passe à "completed" avec sa "conclusion" tant de secondes après
+le début de l'essai, "essai_t0", sinon sa création) et "jobs_detail" : [{"name", "status", "conclusion",
+"fin_il_y_a_s"}] (completedAt = maintenant moins fin_il_y_a_s). `run list` et `run view --json jobs` passent par le
+vrai jq ; `run cancel` annule le run (completed, cancelled).
+
+Fin sur un état, pas sur une durée : "fini_a_la_vue": k, le run est terminé dès son k-ième
+`run view --json jobs` depuis le début de l'essai (cette lecture le voit déjà terminé : il a fini entre la dernière
+lecture du verdict et cette lecture de progrès) ; "fini_a_la_liste": k, de même à son k-ième passage dans `run list`.
+Comme sur GitHub, un run terminé rend ses jobs terminés (completedAt : la fin du run), jamais une liste vide."""
 import datetime as dt
 import fcntl
 import json
 import os
 import subprocess
 import sys
+import time
+
+SCENARIO = json.load(open(os.environ["GH_CI"])) if os.environ.get("GH_CI") else {}
 
 a = sys.argv[1:]
 chemin = os.environ["GH_ETAT"]
@@ -31,6 +50,58 @@ def tete(branche):
     return sortie.split()[0] if sortie else ""
 
 
+def run(ident):
+    return next((x for x in etat["runs"] if x["depot"] == depot and str(x["id"]) == str(ident)), None)
+
+
+def essai(r):
+    return r["essais"][r["essai"]] if r.get("essais") else {}
+
+def iso(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def fin_prevue(r):  # instant de fin d'un essai en cours à durée fixe, sinon None
+    e = essai(r)
+    if "fini_apres_s" not in e:
+        return None
+    t0 = r.get("essai_t0") or dt.datetime.strptime(r["cree"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    return t0 + e["fini_apres_s"]
+
+def compter(r, quoi):  # « vues » ou « listes » : un appel de plus sur ce run ; fini_a_la_<…> atteint, le run est fini
+    r[quoi] = r.get(quoi, 0) + 1
+    k = essai(r).get({"vues": "fini_a_la_vue", "listes": "fini_a_la_liste"}[quoi])
+    if k is not None and r[quoi] >= k and not r.get("fini_t"):
+        r["fini_t"] = time.time()
+
+def statut(r):  # (status, conclusion) du run à cet instant
+    if r.get("annule"):
+        return "completed", "cancelled"
+    e = essai(r)
+    st = e.get("status", "completed")
+    if st != "completed" and (r.get("fini_t") or (fin_prevue(r) is not None and time.time() >= fin_prevue(r))):
+        st = "completed"
+    return st, (e.get("conclusion", "success") if st == "completed" else "")
+
+def jobs(r):
+    e = essai(r)
+    if "jobs_detail" in e and statut(r)[0] != "completed":
+        return [{"name": j["name"], "status": j.get("status", "completed"), "conclusion": j.get("conclusion", ""),
+                 "completedAt": iso(time.time() - j["fin_il_y_a_s"]) if "fin_il_y_a_s" in j else None}
+                for j in e["jobs_detail"]]
+    if e.get("jobs") or "jobs_detail" not in e:
+        return [{"name": k, "status": "completed", "conclusion": v, "completedAt": iso(time.time())} for k, v in e.get("jobs", {}).items()]
+    # run terminé décrit par jobs_detail : ses jobs le sont aussi, au plus tard à la fin du run (GitHub ne rend pas
+    # une liste vide ; le lanceur y lit « 1 terminé depuis … », donc la CI avance)
+    fin = r.get("fini_t") or fin_prevue(r) or time.time()
+    return [{"name": j["name"], "status": "completed",
+             "conclusion": j.get("conclusion") or statut(r)[1],
+             "completedAt": iso(time.time() - j["fin_il_y_a_s"]) if "fin_il_y_a_s" in j else iso(fin)}
+            for j in e["jobs_detail"]]
+
+def jq(donnees, filtre):
+    return subprocess.run(["jq", "-r", filtre or "."], input=json.dumps(donnees), capture_output=True, text=True).stdout.strip()
+
+
 sortie = ""
 if a[:2] == ["pr", "list"]:
     p = [x for x in etat["prs"] if x["depot"] == depot and x["branche"] == opt("--head") and x["base"] == opt("--base")
@@ -49,16 +120,45 @@ elif a[:2] == ["pr", "reopen"]:
     p["ferme"] = False
     if "ci-en-pause" not in p["labels"]:  # la CI ne part que sans l'étiquette
         etat["runs"].append({"depot": depot, "id": 100 + len(etat["runs"]), "sha": tete(p["branche"]),
-                             "cree": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+                             "cree": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                             "essais": SCENARIO.get(depot, []), "essai": 0, "reruns": []})
 elif a[:2] == ["pr", "view"]:
     p = pr(a[2])
     sortie = tete(p["branche"]) if opt("--json") == "headRefOid" else "MERGEABLE"
-elif a[:2] == ["run", "list"]:
-    if "first" in (opt("--jq") or ""):  # attente du verdict en fin de lot
-        r = [x for x in etat["runs"] if x["depot"] == depot]
-        sortie = f"{r[-1]['id']} completed success" if r else "null null null"
-elif a[:2] in (["run", "cancel"], ["run", "rerun"], ["run", "view"]):
-    pass
+elif a[:2] == ["run", "list"]:  # du plus récent au plus ancien, comme GitHub
+    for x in etat["runs"]:
+        if x["depot"] == depot:
+            compter(x, "listes")
+    runs = [{"databaseId": x["id"], "headSha": x["sha"], "status": statut(x)[0], "conclusion": statut(x)[1],
+             "createdAt": x["cree"]} for x in reversed(etat["runs"]) if x["depot"] == depot]
+    sortie = jq(runs, opt("--jq"))
+elif a[:2] == ["run", "rerun"]:
+    r = run(a[2])
+    if r:
+        r["reruns"].append("failed" if "--failed" in a else "tout")
+        r["essai"] = min(r["essai"] + 1, max(len(r["essais"]) - 1, 0))
+        r["essai_t0"] = time.time()
+        r.update({"vues": 0, "listes": 0, "fini_t": None})
+elif a[:2] == ["run", "view"]:
+    r = run(a[2])
+    e = essai(r) if r else {}
+    if "--log-failed" in a:
+        sortie = e.get("log", "")
+    elif opt("--json") == "jobs" and r:
+        compter(r, "vues")
+        sortie = jq({"jobs": jobs(r)}, opt("--jq"))
+elif a[:2] == ["run", "cancel"]:
+    r = run(a[2])
+    if r and statut(r)[0] != "completed":
+        r["annule"] = True
+elif a[:2] == ["workflow", "run"]:  # déploiement des preuves de voie : l'appel est noté, rien ne tourne
+    if os.environ.get("GH_WORKFLOW_ECHEC"):
+        print("faux gh : HTTP 422 workflow refusé", file=sys.stderr)
+        sys.exit(1)
+    # préprod simulée : après le déploiement, le faux curl sert la tête de la branche sur /health (rejeu final)
+    if os.environ.get("REEL_SANTE_FICHIER"):
+        with open(os.environ["REEL_SANTE_FICHIER"], "w") as f:
+            f.write(tete(opt("--ref")))
 else:
     print("faux gh : commande inconnue " + " ".join(a), file=sys.stderr)
     sys.exit(1)
