@@ -100,8 +100,9 @@ VERIF_FIN=${VERIF_FIN:-$VERIF}
 PAUSE=${PAUSE_CI:-ci-en-pause}
 WORKFLOW_BACK=${WORKFLOW_BACK:-back.yml}
 WORKFLOW_FRONT=${WORKFLOW_FRONT:-front.yml}
-# Rouge sans rapport avec le code (Sonar côté serveur, coupure réseau) : jobs rouges relancés une fois en fin de lot.
-MOTIFS_NON_CODE=${MOTIFS_NON_CODE:-'CE Task finished abnormally|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_FETCH_|ERR_SOCKET_TIMEOUT|UND_ERR_CONNECT_TIMEOUT|socket hang up|self-installer exits with code|HttpClient\.Timeout'}
+# Rouge sans rapport avec le code (Sonar côté serveur ou à court de mémoire, coupure réseau, job refusé par le hook de
+# début de job d'un runner auto-hébergé : ci-runner/debut-job.sh) : jobs rouges relancés une fois en fin de lot.
+MOTIFS_NON_CODE=${MOTIFS_NON_CODE:-'CE Task finished abnormally|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_FETCH_|ERR_SOCKET_TIMEOUT|UND_ERR_CONNECT_TIMEOUT|socket hang up|self-installer exits with code|HttpClient\.Timeout|Node\.js process running out of memory|Received Goaway|CI-LOCALE-RESSOURCES|CI-LOCALE-LOT-EN-COURS'}
 INSTALL_BACK=${INSTALL_BACK:-uv sync -q --all-groups}
 INSTALL_FRONT=${INSTALL_FRONT:-pnpm install -s --frozen-lockfile}
 SUITE_FIN=${SUITE_FIN:-"tests, lint, typage, build et e2e complets de chaque application touchée"}
@@ -127,6 +128,18 @@ ATTENTE_ECHEC_S=${ATTENTE_ECHEC_S:-1200}
 # comportement d'avant.
 CI_RELANCE_INSTABLE=${CI_RELANCE_INSTABLE:-1}
 CI_PAS_S=${CI_PAS_S:-60}  # intervalle de lecture des verdicts (réglage d'essai)
+# Attente des verdicts. Sur une machine partagée, le run back d'un lot avait ses tranches de tests vertes et son job
+# quality en file derrière la CI d'un autre lot ; à 3 h l'étape a rendu « pas de verdict », et la seule reprise (relancer
+# impl) rouvrait la PR, ce qui annulait ce run : 1 h 30 de tests perdue. Désormais une relance adopte le run de l'étape
+# CI précédente sur la même tête (en cours, en file ou vert ; rouge seulement avec CI_ADOPTER_ROUGE=1, qui relance ses
+# jobs rouges), et l'attente de CI_ATTENTE_MAX_S est prolongée de CI_PROLONGATION_S à la fois, jusqu'à
+# CI_ATTENTE_PLAFOND_S en tout, tant qu'un job est en cours ou qu'un job s'est terminé dans les CI_PROGRES_S dernières
+# secondes.
+CI_ATTENTE_MAX_S=${CI_ATTENTE_MAX_S:-10800}
+CI_PROLONGATION_S=${CI_PROLONGATION_S:-3600}
+CI_ATTENTE_PLAFOND_S=${CI_ATTENTE_PLAFOND_S:-21600}
+CI_PROGRES_S=${CI_PROGRES_S:-3600}
+CI_ADOPTER_ROUGE=${CI_ADOPTER_ROUGE:-0}
 # Étapes (ou jobs) de tests, et celles qui jugent le code autrement (lint, typage, gardes, audit, Sonar, build) : un
 # rouge de ces dernières n'est jamais instable (expressions régulières étendues, sans casse, sur les noms d'étapes).
 CI_ETAPES_TESTS=${CI_ETAPES_TESTS:-'test|e2e|vitest|pytest|jest|playwright'}
@@ -239,11 +252,26 @@ prs_du_lot() {
       done
 }
 
+# Marque de l'étape CI d'une PR, propre au lot : « <tête> <date ISO> » au moment où le lanceur a retiré l'étiquette pour
+# la rouvrir. Un run de cette tête créé depuis est celui de l'étape CI (jamais un run parti sous l'étiquette, aux jobs
+# sautés, qui n'a rien testé).
+ci_marque() { echo "$LOGS/$PREFIX-ci-$(basename "$1")-pr$2-rouverte"; }
 # CI en pause pendant le lot : l'étiquette fait sauter les jobs de PR de la CI (leur `if:` la teste), et un run
-# parti avant elle, à l'ouverture de la PR par une passe, est annulé.
-ci_pause() {
-  local dir n br wf id
+# parti avant elle, à l'ouverture de la PR par une passe, est annulé. Sauf si la tête de la PR est encore celle de la
+# dernière étape CI : son run est laissé à l'étape CI, qui l'adoptera (relance d'impl après « pas de verdict »). Dès
+# qu'une passe a poussé, la tête change et la pause reprend.
+ci_pause() {  # [debut : ligne au log pour chaque run gardé]
+  local dir n br wf id m sha
   prs_du_lot | while read -r dir n br wf; do
+    m=$(ci_marque "$dir" "$n")
+    if [ -s "$m" ]; then
+      sha=$(cd "$dir" && gh pr view "$n" --json headRefOid --jq .headRefOid 2>/dev/null)
+      if [ -n "$sha" ] && [ "$sha" = "$(cut -d' ' -f1 "$m")" ]; then
+        [ "${1:-}" = debut ] && note "CI : PR $n ($(basename "$dir")) : tête ${sha:0:8} inchangée depuis l'étape CI précédente, ni étiquette ni annulation (son run sera adopté)"
+        continue
+      fi
+      rm -f "$m"
+    fi
     (cd "$dir" && gh pr edit "$n" --add-label "$PAUSE" >/dev/null 2>&1) || note "CI : étiquette $PAUSE non posée sur la PR $n ($dir)"
     for id in $(cd "$dir" && gh run list --workflow "$wf" --branch "$br" --event pull_request --limit 20 \
                   --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId' 2>/dev/null); do
@@ -256,35 +284,97 @@ ci_pause() {
 # l'attend. Le lanceur retire l'étiquette, rouvre les PR (le back n'écoute pas `synchronize`, et la tête du
 # front a été poussée sous l'étiquette), attend les verdicts et les écrit dans le log de chaîne : le hook
 # job-done les remet à l'agent. Une tâche Sonar tombée côté serveur est relancée une fois.
+# Run `pull_request` le plus récent de la tête <sha>, créé depuis <date> : « <id> <status> <conclusion> <createdAt> ».
+run_de_tete() {  # <dir> <wf> <branche> <sha> <date ISO>
+  (cd "$1" && gh run list --workflow "$2" --branch "$3" --event pull_request --limit 10 \
+     --json databaseId,headSha,status,conclusion,createdAt \
+     --jq "map(select(.headSha == \"$4\" and .createdAt >= \"$5\")) | first | \"\(.databaseId) \(.status) \(.conclusion // \"-\") \(.createdAt)\"" 2>/dev/null)
+}
+duree_txt() { if [ $(($1 % 3600)) -eq 0 ]; then echo "$(($1 / 3600)) h"; elif [ $(($1 % 60)) -eq 0 ]; then echo "$(($1 / 60)) min"; else echo "$1 s"; fi; }
+# La CI avance-t-elle ? Pour chaque run attendu (« <PR> <dir> <run> »), un job en cours ou un job terminé depuis moins de
+# CI_PROGRES_S. Écrit ce qui avance, rend 1 si rien.
+ci_avance() {
+  local n dir id seuil quoi en_cours finis
+  seuil=$(date -u -d "@$(($(date +%s) - CI_PROGRES_S))" +%Y-%m-%dT%H:%M:%SZ)
+  quoi=$(while read -r n dir id; do
+           [ -n "$id" ] || continue
+           en_cours=0 finis=0
+           read -r en_cours finis < <(cd "$dir" && gh run view "$id" --json jobs \
+             --jq "\"\([.jobs[] | select(.status == \"in_progress\")] | length) \([.jobs[] | select(.status == \"completed\" and (.completedAt // \"\") >= \"$seuil\")] | length)\"" </dev/null 2>/dev/null)
+           [ "${en_cours:-0}" -gt 0 ] || [ "${finis:-0}" -gt 0 ] && echo "PR $n run $id : ${en_cours:-0} job(s) en cours, ${finis:-0} terminé(s) depuis $(duree_txt "$CI_PROGRES_S")"
+         done | paste -sd';' - | sed 's/;/ ; /g')
+  [ -n "$quoi" ] && echo "$quoi"
+}
 ci_fin() {
-  local lignes l dir n br wf sha run id statut concl rouges t0 rc=0 journal t instables
+  local lignes l dir n br wf sha run id statut concl cree rouges t0 rc=0 journal t instables m etat_run
   mapfile -t lignes < <(prs_du_lot)
   [ ${#lignes[@]} -eq 0 ] && { note "CI : aucune PR ouverte vers $REL pour ce lot, rien à lancer"; return 0; }
   # marqueur pour d'éventuels hooks de runner auto-hébergé : ils peuvent refuser les runs d'un lot en cours, sauf
   # pendant cette étape
   : >"$LOT/.ci-fin"
   t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  local -A verdict=() relance=() depuis=() runid=()
   for l in "${lignes[@]}"; do
     read -r dir n br wf <<<"$l"
+    # relance de l'étape (« pas de verdict », lanceur arrêté) : le run de l'étape précédente sur cette tête est adopté,
+    # pas annulé par une nouvelle réouverture
+    m=$(ci_marque "$dir" "$n"); id="" statut="" concl="" cree=""
+    sha=$(cd "$dir" && gh pr view "$n" --json headRefOid --jq .headRefOid 2>/dev/null)
+    if [ -n "$sha" ] && [ -s "$m" ] && [ "$(cut -d' ' -f1 "$m")" = "$sha" ]; then
+      read -r id statut concl cree <<<"$(run_de_tete "$dir" "$wf" "$br" "$sha" "$(cut -d' ' -f2 "$m")")"
+    fi
+    etat_run=""
+    case ${id:-null}/$statut/$concl in
+      null/*) ;;
+      */completed/success) etat_run=vert ;;
+      */completed/failure) [ "$CI_ADOPTER_ROUGE" = 1 ] && etat_run=rouge ;;
+      */completed/*) ;;  # annulé, sauté… : rien de jugé, réouverture
+      */queued/*|*/waiting/*|*/pending/*|*/requested/*) etat_run="en file" ;;
+      *) etat_run="en cours" ;;
+    esac
+    if [ -n "$etat_run" ]; then
+      depuis[$n]=$cree; runid[$n]=$id
+      note "CI : PR $n : run $id déjà $etat_run sur la tête, adopté"
+      if [ "$etat_run" = rouge ]; then
+        relance[$n]=1  # la relance unique de ce run est celle-ci
+        (cd "$dir" && gh run rerun "$id" --failed >/dev/null 2>&1) && note "CI : PR $n, run $id : jobs rouges relancés (CI_ADOPTER_ROUGE=1)"
+      fi
+      continue
+    fi
+    [ -n "$id" ] && [ "$id" != null ] && note "CI : PR $n : run $id $statut/$concl sur la tête, pas adopté : réouverture"
+    depuis[$n]=$t0
     (cd "$dir" && gh pr edit "$n" --remove-label "$PAUSE" >/dev/null 2>&1)
+    [ -n "$sha" ] && echo "$sha $t0" >"$m"
     if (cd "$dir" && gh pr close "$n" >/dev/null 2>&1 && gh pr reopen "$n" >/dev/null 2>&1); then
       note "CI : PR $n ($(basename "$dir")) rouverte sans $PAUSE, run attendu"
     else
       note "CI : réouverture de la PR $n impossible ($dir)"; rc=1
     fi
   done
-  local -A verdict=() relance=()
-  local fin=$((SECONDS + 10800))
-  while [ "${#verdict[@]}" -lt "${#lignes[@]}" ] && [ "$SECONDS" -lt "$fin" ]; do
+  local debut=$SECONDS fin=$((SECONDS + CI_ATTENTE_MAX_S)) avance="" arret="" dernier=""
+  while [ "${#verdict[@]}" -lt "${#lignes[@]}" ]; do
+    if [ "$SECONDS" -ge "$fin" ]; then
+      # Avant de renoncer, une dernière lecture des verdicts (`dernier`) : un run qui finit entre la lecture du verdict
+      # et celle des jobs, ou une liste de jobs rendue vide par l'API, ne doit pas donner « pas de verdict » sur un run
+      # fini.
+      if [ $((fin - debut)) -ge "$CI_ATTENTE_PLAFOND_S" ]; then arret="plafond de $(duree_txt "$CI_ATTENTE_PLAFOND_S") atteint"; dernier=1
+      else
+        avance=$(for l in "${lignes[@]}"; do read -r dir n br wf <<<"$l"; [ -n "${verdict[$n]:-}" ] || echo "$n $dir ${runid[$n]:-}"; done | ci_avance)
+        if [ -z "$avance" ]; then arret="aucun job en cours ni terminé depuis $(duree_txt "$CI_PROGRES_S")"; dernier=1
+        else
+          fin=$((fin + CI_PROLONGATION_S)); [ $((fin - debut)) -gt "$CI_ATTENTE_PLAFOND_S" ] && fin=$((debut + CI_ATTENTE_PLAFOND_S))
+          note "CI : pas encore de verdict après $(duree_txt $((SECONDS - debut))), la CI avance ($avance) : attente prolongée jusqu'à $(duree_txt $((fin - debut))) en tout"
+        fi
+      fi
+    fi
     sleep "$CI_PAS_S"
     for l in "${lignes[@]}"; do
       read -r dir n br wf <<<"$l"
       [ -n "${verdict[$n]:-}" ] && continue
       sha=$(cd "$dir" && gh pr view "$n" --json headRefOid --jq .headRefOid 2>/dev/null) || continue
-      run=$(cd "$dir" && gh run list --workflow "$wf" --branch "$br" --event pull_request --limit 10 \
-              --json databaseId,headSha,status,conclusion,createdAt \
-              --jq "map(select(.headSha == \"$sha\" and .createdAt >= \"$t0\")) | first | \"\(.databaseId) \(.status) \(.conclusion)\"" 2>/dev/null)
-      read -r id statut concl <<<"$run"
+      run=$(run_de_tete "$dir" "$wf" "$br" "$sha" "${depuis[$n]}")
+      read -r id statut concl cree <<<"$run"
+      [ "${id:-null}" != null ] && runid[$n]=$id
       # PR en conflit avec la release : GitHub ne crée pas de run `pull_request`, inutile d'attendre 3 h
       if [ "${id:-null}" = null ]; then
         if [ "$(cd "$dir" && gh pr view "$n" --json mergeable --jq .mergeable 2>/dev/null)" = CONFLICTING ]; then
@@ -300,11 +390,12 @@ ci_fin() {
       if [ "$concl" = failure ] && [ -z "${relance[$n]:-}" ]; then
         journal=$LOGS/$PREFIX-ci-pr$n-run$id-essai1.log
         (cd "$dir" && gh run view "$id" --log-failed >"$journal" 2>/dev/null)
-        # rouge qui ne juge pas le code : tâche Sonar tombée côté serveur, runner à court de ressources, ou coupure
-        # réseau pendant un téléchargement (pnpm, registre npm, actions)
+        # rouge qui ne juge pas le code : tâche Sonar tombée côté serveur ou analyseur à court de mémoire, runner à court
+        # de ressources (marques d'un hook de début de job : ci-runner/debut-job.sh), job d'un run adopté refusé par ce
+        # hook pendant le démarrage de la relance d'impl, ou coupure réseau pendant un téléchargement
         if grep -qE "$MOTIFS_NON_CODE" "$journal"; then
           relance[$n]=1
-          (cd "$dir" && gh run rerun "$id" --failed >/dev/null 2>&1) && note "CI : PR $n, rouge sans rapport avec le code (run $id : Sonar côté serveur, ressources ou réseau), jobs rouges relancés une fois"
+          (cd "$dir" && gh run rerun "$id" --failed >/dev/null 2>&1) && note "CI : PR $n, rouge sans rapport avec le code (run $id : Sonar côté serveur ou à court de mémoire, ressources ou réseau), jobs rouges relancés une fois"
           continue
         fi
         # test instable : rouge sur des tests seulement, sur une tête dont la partie mécanique locale était verte
@@ -332,8 +423,12 @@ ci_fin() {
       note "CI : PR $n ($(basename "$dir")) : $concl, run $id${rouges:+, jobs rouges : $rouges}"
       [ "$concl" = success ] || rc=1
     done
+    [ -n "$dernier" ] && break
   done
-  [ "${#verdict[@]}" -lt "${#lignes[@]}" ] && { note "CI : pas de verdict en 3 h pour toutes les PR"; rc=1; }
+  if [ "${#verdict[@]}" -lt "${#lignes[@]}" ]; then
+    note "CI : pas de verdict en $(duree_txt $((fin - debut))) pour toutes les PR ($arret) ; relancer impl adopte les runs en cours sur ces têtes, sans réouverture"
+    rc=1
+  fi
   rm -f "$LOT/.ci-fin"
   return $rc
 }
@@ -1245,7 +1340,7 @@ case $MODE in
     for c in $(grep -vE '^[[:space:]]*(#|$)' "$ETAPES" | awk '$2 ~ /^[ABC]$/ && $4 != "-" {print $4}' | tr ',' ' '); do
       trello_wip "$c"
     done
-    ci_pause
+    ci_pause debut
     # la voie C est facultative : elle ne part que si etapes.txt lui donne des étapes au lancement
     avec_c=""; [ -n "$(prochaine C)" ] && avec_c=1
     E2E_PORT=$E2E_PORT_A phase A & pa=$!

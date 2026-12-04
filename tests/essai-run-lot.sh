@@ -9,15 +9,17 @@
 # après la CI (vert, rouge, sauté sur CI rouge, reporté puis joué par run-reel.sh --deployer), la garde du scénario de
 # rejeu (carte marquée `rejeu` dans etapes.txt), le port des e2e tenu à la fin du front (étranger : non joué, sans
 # passe ; orphelin du lot : arrêté), enfin deux lots en même temps (une partie mécanique à la fois sur la machine) et
-# une partie mécanique derrière un job de CI de la machine.
-# Durée : cinq minutes et demie environ (chaque étape CI du premier lot attend 60 s avant de lire un verdict).
+# une partie mécanique derrière un job de CI de la machine ; enfin l'étape CI relancée : run adopté (en cours, vert,
+# rouge), attente prolongée tant que la CI avance.
+# Durée : six minutes et demie environ (chaque étape CI du premier lot attend 60 s avant de lire un verdict).
 #   bash tests/essai-run-lot.sh      (sortie 0 = tout passe)
 #   RUN_LOT_ESSAI=/chemin/run-lot.sh bash tests/essai-run-lot.sh    essaie une copie d'atelier avant de l'installer
+#   GARDER_ESSAI=1 bash tests/essai-run-lot.sh    garde le dossier de travail (logs de chaîne, état du faux gh)
 set -uo pipefail
 ICI=$(cd "$(dirname "$0")" && pwd)
 RACINE=$(dirname "$ICI")
 T=$(mktemp -d "${TMPDIR:-/tmp}/essai-run-lot-XXXXXX")
-trap 'rm -rf "$T"' EXIT
+if [ -n "${GARDER_ESSAI:-}" ]; then echo "dossier de travail gardé : $T"; else trap 'rm -rf "$T"' EXIT; fi
 ECHECS=0
 verifier() {  # <condition (code de retour de la commande)> <texte>
   if eval "$1"; then echo "  ok   $2"; else echo "  ÉCHEC $2"; ECHECS=$((ECHECS + 1)); fi
@@ -248,6 +250,8 @@ cp "$T/lot/common-back.md" "$T/lot/common-front.md" "$T/lot-ci/"
 CHAINE_CI=$T/logs/essai-100ci-impl-chain.log
 essai_ci() {  # <scénario JSON> [VAR=valeur…] : lance le lot (étapes déjà faites : seule l'étape CI tourne)
   echo "$1" >"$T/ci.json"; shift
+  # chaque essai simule un run neuf : sans la marque de l'étape CI précédente, rien n'est adopté (section 24)
+  rm -f "$T"/logs/essai-100ci-ci-*-rouverte
   DEJA=$(cat "$CHAINE_CI" 2>/dev/null | wc -l)
   env "$@" GH_CI="$T/ci.json" CI_PAS_S=1 bash "$T/run-lot.sh" "$T/lot-ci" impl >/dev/null 2>&1
   tail -n +$((DEJA + 1)) "$CHAINE_CI" >"$T/ci-chaine.log"
@@ -576,6 +580,85 @@ verifier '[ $rc -eq 0 ] && [ "$(grep -c "FINB : partie mécanique en attente du 
   "job de CI en cours : la partie mécanique l'attend, une ligne au log"
 verifier 'grep -qE "FINB : verrous de la machine pris après [3-9] s" "$CC" && [ "$(ligne_de "verrous de la machine pris" "$CC")" -lt "$(ligne_de "partie mécanique sans Claude" "$CC")" ] && grep -q "OK étape FINB : partie mécanique verte" "$CC"' \
   "jouée après la fin du job de CI"
+
+# ---------------------------------------------------------------- étape CI : adoption et prolongation
+echo "24. étape CI : arrêt sans progrès, puis relances qui adoptent le run (en cours, vert, rouge), prolongation, plafond"
+d=$T/lot-24; mkdir -p "$d"
+sed 's/PREFIX=essai-100/PREFIX=essai-10024/' "$T/lot/lot.conf" >"$d/lot.conf"
+printf 'FINB FIN back - feat/1.0.0-lot release/1.0.0\nFINF FIN front - feat/1.0.0-lot release/1.0.0\n' >"$d/etapes.txt"
+echo 'ok | true' >"$d/fin-mecanique-back.txt"; echo 'ok | true' >"$d/fin-mecanique-front.txt"
+cp "$T/lot/common-back.md" "$T/lot/common-front.md" "$d/"
+C=$T/logs/essai-10024-impl-chain.log
+regler_run() {  # <dépôt> <essais JSON> : le dernier run du dépôt suit ces essais à partir de maintenant
+  python3 -I - "$GH_ETAT" "$1" "$2" <<'FIN'
+import json, sys, time
+e = json.load(open(sys.argv[1]))
+r = [x for x in e["runs"] if x["depot"] == sys.argv[2]][-1]
+r.update({"essais": json.loads(sys.argv[3]), "essai": 0, "essai_t0": time.time(), "annule": False, "reruns": [],
+          "vues": 0, "listes": 0, "fini_t": None})
+json.dump(e, open(sys.argv[1], "w"), indent=1)
+FIN
+}
+nb_runs() { python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["runs"]))' "$GH_ETAT"; }
+dernier_run() { python3 -I -c 'import json, sys; r = [x for x in json.load(open(sys.argv[1]))["runs"] if x["depot"] == sys.argv[2]][-1]
+print(r["id"], "annule" if r.get("annule") else "vivant")' "$GH_ETAT" "$1"; }
+reouvertures() { python3 -I -c 'import json, sys; print(sum(1 for a in json.load(open(sys.argv[1]))["appels"] if a[:2] == ["pr", "reopen"]))' "$GH_ETAT"; }
+lance_24() {  # [VAR=valeur…] : relance du lot, sa part du log de chaîne dans $T/c24.log
+  local deja; deja=$(cat "$C" 2>/dev/null | wc -l)
+  env CI_PAS_S=1 CI_PROGRES_S=60 "$@" bash "$T/run-lot.sh" "$d" impl >/dev/null 2>&1; rc=$?
+  tail -n +$((deja + 1)) "$C" >"$T/c24.log"
+}
+EN_FILE='{"status": "in_progress", "jobs_detail": [{"name": "tests (1)", "status": "completed", "conclusion": "success", "fin_il_y_a_s": 7200}, {"name": "quality", "status": "queued"}]}'
+echo "{\"back\": [$EN_FILE], \"front\": [{\"conclusion\": \"success\"}]}" >"$T/ci24.json"
+lance_24 GH_CI="$T/ci24.json" CI_ATTENTE_MAX_S=3 CI_PROLONGATION_S=2 CI_ATTENTE_PLAFOND_S=8
+read -r RUN_B _ <<<"$(dernier_run back)"
+verifier '[ $rc -ne 0 ] && grep -qE "CI : PR [0-9]+ \(front\) : success" "$T/c24.log" && grep -q "CI : pas de verdict en 3 s pour toutes les PR (aucun job en cours ni terminé depuis 1 min) ; relancer impl adopte les runs en cours" "$T/c24.log" && ! grep -q "prolongée" "$T/c24.log"' \
+  "back : job en file, dernier job fini il y a 2 h : pas de prolongation, « pas de verdict » à 3 s"
+# fin du run sur un état, pas sur une durée : la 1re lecture de progrès le voit en cours (une
+# prolongation), il finit juste avant la 2e, entre deux lectures du verdict ; c'est l'instant où le faux gh rendait
+# une liste de jobs vide, lue « aucun job en cours ni terminé » : « pas de verdict » sur un run vert
+regler_run back '[{"status": "in_progress", "fini_a_la_vue": 2, "conclusion": "success", "jobs_detail": [{"name": "quality", "status": "in_progress"}]}]'
+R0=$(nb_runs); O0=$(reouvertures)
+lance_24 CI_ATTENTE_MAX_S=1 CI_PROLONGATION_S=2 CI_ATTENTE_PLAFOND_S=30
+verifier '[ $rc -eq 0 ] && [ "$(nb_runs)" -eq "$R0" ] && [ "$(reouvertures)" -eq "$O0" ] && ! grep -q "rouverte" "$T/c24.log"' \
+  "relance d'impl : aucune réouverture, aucun run nouveau"
+verifier 'grep -qE "CI : PR [0-9]+ \(back\) : tête [0-9a-f]{8} inchangée depuis l.étape CI précédente, ni étiquette ni annulation" "$T/c24.log" && [ "$(dernier_run back)" = "$RUN_B vivant" ]' \
+  "au lancement, ci_pause n'annule pas le run de la tête inchangée"
+verifier 'grep -qE "CI : PR [0-9]+ : run $RUN_B déjà en cours sur la tête, adopté$" "$T/c24.log" && grep -qE "CI : PR [0-9]+ : run [0-9]+ déjà vert sur la tête, adopté$" "$T/c24.log"' \
+  "back : run en cours adopté ; front : run vert adopté"
+verifier 'grep -qE "CI : pas encore de verdict après [0-9]+ s, la CI avance \(PR [0-9]+ run $RUN_B : 1 job\(s\) en cours, 0 terminé\(s\) depuis 1 min\) : attente prolongée jusqu.à [0-9]+ s en tout" "$T/c24.log" && grep -qE "CI : PR [0-9]+ \(back\) : success, run $RUN_B$" "$T/c24.log"' \
+  "job en cours : attente prolongée (ligne au log), puis verdict du run adopté"
+verifier 'grep -qE "la CI avance \(PR [0-9]+ run $RUN_B : 0 job\(s\) en cours, 1 terminé\(s\) depuis 1 min\) : attente prolongée" "$T/c24.log" && ! grep -q "pas de verdict" "$T/c24.log"' \
+  "run fini juste avant la lecture de progrès : compté comme terminé, attente prolongée, pas « pas de verdict »"
+regler_run back '[{"status": "in_progress", "jobs_detail": [{"name": "quality", "status": "in_progress"}]}]'
+lance_24 CI_ATTENTE_MAX_S=1 CI_PROLONGATION_S=1 CI_ATTENTE_PLAFOND_S=4
+verifier '[ $rc -ne 0 ] && [ "$(grep -c "attente prolongée" "$T/c24.log")" -ge 2 ] && grep -q "CI : pas de verdict en 4 s pour toutes les PR (plafond de 4 s atteint)" "$T/c24.log"' \
+  "CI qui avance sans finir : prolongée jusqu'au plafond, puis « pas de verdict »"
+regler_run back '[{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tLint (ruff)\t2026Z E501"}, {"conclusion": "success"}]'
+R0=$(nb_runs)
+lance_24 CI_ADOPTER_ROUGE=1
+verifier '[ $rc -eq 0 ] && grep -qE "CI : PR [0-9]+ : run $RUN_B déjà rouge sur la tête, adopté$" "$T/c24.log" && grep -q "run $RUN_B : jobs rouges relancés (CI_ADOPTER_ROUGE=1)" "$T/c24.log" && [ "$(relances back)" = failed ] && [ "$(nb_runs)" -eq "$R0" ] && grep -qE "CI : PR [0-9]+ \(back\) : success, run $RUN_B$" "$T/c24.log"' \
+  "CI_ADOPTER_ROUGE=1 : run rouge adopté, jobs rouges relancés, vert"
+regler_run back '[{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tLint (ruff)\t2026Z E501"}]'
+echo '{"back": [{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tAnalyse Sonar\t2026Z ERROR Node.js process running out of memory"}, {"conclusion": "success"}]}' >"$T/ci24.json"
+R0=$(nb_runs)
+lance_24 GH_CI="$T/ci24.json"
+verifier 'grep -qE "CI : PR [0-9]+ : run $RUN_B completed/failure sur la tête, pas adopté : réouverture" "$T/c24.log" && grep -qE "CI : PR [0-9]+ \(back\) rouverte sans ci-en-pause" "$T/c24.log" && [ "$(nb_runs)" -eq $((R0 + 1)) ] && grep -qE "run [0-9]+ déjà vert sur la tête, adopté" "$T/c24.log"' \
+  "run rouge sans CI_ADOPTER_ROUGE : réouverture comme avant (le front vert reste adopté)"
+verifier '[ $rc -eq 0 ] && grep -q "rouge sans rapport avec le code (run [0-9]* : Sonar côté serveur ou à court de mémoire" "$T/c24.log" && [ "$(relances back)" = failed ]' \
+  "« Node.js process running out of memory » : rouge sans rapport avec le code, relancé une fois"
+regler_run back '[{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tAnalyse Sonar\t2026Z ERROR Received Goaway"}, {"conclusion": "success"}]'
+lance_24 CI_ADOPTER_ROUGE=1
+verifier '[ $rc -eq 0 ] && grep -q "jobs rouges relancés (CI_ADOPTER_ROUGE=1)" "$T/c24.log" && [ "$(relances back)" = failed ]' \
+  "run rouge adopté : une seule relance (la sienne), même pour un motif sans rapport avec le code"
+regler_run back '[{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tAnalyse Sonar\t2026Z ERROR Received Goaway"}]'
+echo '{"back": [{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tAnalyse Sonar\t2026Z ERROR Received Goaway"}, {"conclusion": "success"}]}' >"$T/ci24.json"
+lance_24 GH_CI="$T/ci24.json"
+verifier '[ $rc -eq 0 ] && grep -q "rouge sans rapport avec le code" "$T/c24.log" && [ "$(relances back)" = failed ]' "« Received Goaway » : rouge sans rapport avec le code, relancé une fois"
+regler_run back '[{"status": "in_progress", "fini_a_la_liste": 2, "conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tSet up job\t2026Z CI-LOCALE-LOT-EN-COURS : feat/1.0.0-lot est une branche d un lot en cours"}, {"conclusion": "success"}]'
+lance_24
+verifier '[ $rc -eq 0 ] && grep -q "déjà en cours sur la tête, adopté" "$T/c24.log" && grep -q "rouge sans rapport avec le code" "$T/c24.log" && [ "$(relances back)" = failed ]' \
+  "run adopté dont un job a été refusé pendant le démarrage de la relance (CI-LOCALE-LOT-EN-COURS) : relancé une fois"
 
 echo
 if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; tail -n 15 "${CHAINE_R2:-/dev/null}" 2>/dev/null; tail -n 30 "${CHAINE_CI:-/dev/null}" 2>/dev/null; fi
