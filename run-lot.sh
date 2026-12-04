@@ -101,6 +101,17 @@ E2E_PORT_B=${E2E_PORT_B:-3124}
 E2E_PORT_C=${E2E_PORT_C:-3125}
 # Attente avant de rejouer une passe qui a échoué en moins de 10 min (panne de quota, réseau…).
 ATTENTE_ECHEC_S=${ATTENTE_ECHEC_S:-1200}
+# Test instable en CI de fin de lot. Sur un lot réel, près d'un tiers des CI de PR ont rougi, plusieurs à cause de tests
+# qui passent à la relance sans changement de code, que l'agent relançait à la main, parfois après 45 min. Un run rouge
+# sur des tests seulement, sur une tête dont la partie mécanique locale était verte, est relancé une fois (jobs rouges) ;
+# vert à la relance, chaque test est nommé INSTABLE dans le log de chaîne, pour sa quarantaine. CI_RELANCE_INSTABLE=0 :
+# comportement d'avant.
+CI_RELANCE_INSTABLE=${CI_RELANCE_INSTABLE:-1}
+CI_PAS_S=${CI_PAS_S:-60}  # intervalle de lecture des verdicts (réglage d'essai)
+# Étapes (ou jobs) de tests, et celles qui jugent le code autrement (lint, typage, gardes, audit, Sonar, build) : un
+# rouge de ces dernières n'est jamais instable (expressions régulières étendues, sans casse, sur les noms d'étapes).
+CI_ETAPES_TESTS=${CI_ETAPES_TESTS:-'test|e2e|vitest|pytest|jest|playwright'}
+CI_ETAPES_AUTRES=${CI_ETAPES_AUTRES:-'lint|ruff|eslint|typage|mypy|tsc|garde|audit|sonar|build|bundle'}
 
 note() { echo "$(date -Is) ${VOIE:+[voie $VOIE] }$*" | tee -a "$CHAIN"; }
 
@@ -193,7 +204,7 @@ ci_pause() {
 # front a été poussée sous l'étiquette), attend les verdicts et les écrit dans le log de chaîne : le hook
 # job-done les remet à l'agent. Une tâche Sonar tombée côté serveur est relancée une fois.
 ci_fin() {
-  local lignes l dir n br wf sha run id statut concl rouges t0 rc=0
+  local lignes l dir n br wf sha run id statut concl rouges t0 rc=0 journal t instables
   mapfile -t lignes < <(prs_du_lot)
   [ ${#lignes[@]} -eq 0 ] && { note "CI : aucune PR ouverte vers $REL pour ce lot, rien à lancer"; return 0; }
   # marqueur pour d'éventuels hooks de runner auto-hébergé : ils peuvent refuser les runs d'un lot en cours, sauf
@@ -212,7 +223,7 @@ ci_fin() {
   local -A verdict=() relance=()
   local fin=$((SECONDS + 10800))
   while [ "${#verdict[@]}" -lt "${#lignes[@]}" ] && [ "$SECONDS" -lt "$fin" ]; do
-    sleep 60
+    sleep "$CI_PAS_S"
     for l in "${lignes[@]}"; do
       read -r dir n br wf <<<"$l"
       [ -n "${verdict[$n]:-}" ] && continue
@@ -231,16 +242,36 @@ ci_fin() {
         continue
       fi
       [ "$statut" = completed ] || continue
-      # relance unique d'un rouge qui ne juge pas le code : tâche Sonar tombée côté serveur, runner à court de
-      # ressources, ou coupure réseau pendant un téléchargement (pnpm, registre npm, actions)
-      if [ "$concl" = failure ] && [ -z "${relance[$n]:-}" ] \
-         && (cd "$dir" && gh run view "$id" --log-failed 2>/dev/null | grep -qE "$MOTIFS_NON_CODE"); then
-        relance[$n]=1
-        (cd "$dir" && gh run rerun "$id" --failed >/dev/null 2>&1) && note "CI : PR $n, rouge sans rapport avec le code (run $id : Sonar côté serveur, ressources ou réseau), jobs rouges relancés une fois"
-        continue
+      # Une seule relance par run, quel que soit le motif. Journal des étapes rouges du premier essai, gardé : les
+      # identifiants des tests instables s'y lisent si la relance est verte.
+      if [ "$concl" = failure ] && [ -z "${relance[$n]:-}" ]; then
+        journal=$LOGS/$PREFIX-ci-pr$n-run$id-essai1.log
+        (cd "$dir" && gh run view "$id" --log-failed >"$journal" 2>/dev/null)
+        # rouge qui ne juge pas le code : tâche Sonar tombée côté serveur, runner à court de ressources, ou coupure
+        # réseau pendant un téléchargement (pnpm, registre npm, actions)
+        if grep -qE "$MOTIFS_NON_CODE" "$journal"; then
+          relance[$n]=1
+          (cd "$dir" && gh run rerun "$id" --failed >/dev/null 2>&1) && note "CI : PR $n, rouge sans rapport avec le code (run $id : Sonar côté serveur, ressources ou réseau), jobs rouges relancés une fois"
+          continue
+        fi
+        # test instable : rouge sur des tests seulement, sur une tête dont la partie mécanique locale était verte
+        if [ "$CI_RELANCE_INSTABLE" != 0 ] && grep -qxF "$sha" "$LOGS/$PREFIX-meca-verte-${wf%.yml}" 2>/dev/null \
+           && rouge_de_tests "$journal" "$(cd "$dir" && gh run view "$id" --json jobs --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(",")' 2>/dev/null)"; then
+          relance[$n]=instable
+          (cd "$dir" && gh run rerun "$id" --failed >/dev/null 2>&1) && note "CI : PR $n, run $id rouge sur des tests seulement, sur une tête dont la partie mécanique locale était verte : jobs rouges relancés une fois (test instable ?)"
+          continue
+        fi
       fi
       [ "$concl" = cancelled ] && continue  # remplacé par un run plus récent sur la même tête
       verdict[$n]=$concl
+      # rouge puis vert sans changement de code : une ligne par test, format stable (lue pour la quarantaine)
+      if [ "$concl" = success ] && [ "${relance[$n]:-}" = instable ]; then
+        mapfile -t instables < <(tests_rouges_ci "$LOGS/$PREFIX-ci-pr$n-run$id-essai1.log")
+        [ ${#instables[@]} -gt 0 ] || instables=("(tests non identifiés)")
+        for t in "${instables[@]}"; do
+          note "CI : PR $n ($(basename "$dir")) : INSTABLE $t (rouge puis vert sans changement de code, run $id)"
+        done
+      fi
       rouges=""
       [ "$concl" = success ] || rouges=$(cd "$dir" && gh run view "$id" --json jobs --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")' 2>/dev/null)
       # run aux jobs sautés : il n'a rien testé (étiquette remise entre-temps ?), ce n'est jamais un vert
@@ -252,6 +283,26 @@ ci_fin() {
   [ "${#verdict[@]}" -lt "${#lignes[@]}" ] && { note "CI : pas de verdict en 3 h pour toutes les PR"; rc=1; }
   rm -f "$LOT/.ci-fin"
   return $rc
+}
+
+# Le run rouge ne l'est-il que sur des tests ? <journal --log-failed> <jobs rouges, séparés par des virgules>. Les lignes
+# de `gh run view --log-failed` commencent par « <job>\t<étape>\t » : on juge les étapes rouges, à défaut les jobs.
+rouge_de_tests() {
+  local etapes
+  etapes=$(awk -F'\t' 'NF >= 3 {print $1 " / " $2}' "$1" 2>/dev/null | sort -u)
+  [ -n "$etapes" ] || etapes=$(tr ',' '\n' <<<"$2" | sed 's/^ *//; /^$/d')
+  [ -n "$etapes" ] || return 1
+  grep -qiE "$CI_ETAPES_AUTRES" <<<"$etapes" && return 1
+  ! grep -viE "$CI_ETAPES_TESTS" <<<"$etapes" | grep -q .
+}
+# Identifiants des tests rouges d'un journal de CI : pytest (FAILED/ERROR chemin::test), vitest (FAIL chemin > nom),
+# e2e du front (✗ nom.e2e.mjs). Un par ligne, sans doublon.
+tests_rouges_ci() {
+  {
+    grep -oE '(FAILED|ERROR) [^ ]+::[^ ]+' "$1" | cut -d' ' -f2-
+    grep -oE 'FAIL +[^ ]+\.(test|spec)\.[cm]?[jt]sx?( > .*)?$' "$1" | sed -E 's/^FAIL +//; s/[[:space:]]+$//'
+    grep -oE '✗ [^ ]+\.e2e\.mjs' "$1" | sed 's/^✗ //'
+  } 2>/dev/null | awk '!vu[$0]++'
 }
 
 # Lot interrompu avant sa fin : la CI ne reste pas en pause, mais rien n'est relancé (l'agent décide).
@@ -639,7 +690,9 @@ mecanique() {  # <nom> <repo> <branche> <base> <rapport> <passage>
   fi
   rendre_creneau; exec {fd}>&-
   case $rc in
-    0) note "OK étape $nom : partie mécanique verte sur $(git -C "$dir" rev-parse --short HEAD) ($((SECONDS - t0))s)" ;;
+    0) note "OK étape $nom : partie mécanique verte sur $(git -C "$dir" rev-parse --short HEAD) ($((SECONDS - t0))s)"
+       # têtes vertes en local : l'étape CI ne relance un rouge de tests (instable) que sur l'une d'elles
+       git -C "$dir" rev-parse HEAD >>"$LOGS/$PREFIX-meca-verte-$(basename "$(workflow_de "$repo")" .yml)" ;;
     1) note "étape $nom : partie mécanique ROUGE en $((SECONDS - t0))s, $(sed -n 's/^Verdict : //p' "$rapport" | head -n 1) (rapport $rapport)" ;;
     *) note "ÉCHEC étape $nom : la partie mécanique n'a pas pu tourner (rc=$rc, voir $CHAIN)"; rc=3 ;;
   esac

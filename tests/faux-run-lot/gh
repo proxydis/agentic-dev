@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Faux `gh` pour l'essai de run-lot.sh : les PR ouvertes par le faux claude, leurs étiquettes, et un run vert par
-PR rouverte en fin de lot. Le dépôt est celui du dossier courant (run-lot.sh lance gh depuis chaque dépôt)."""
+PR rouverte en fin de lot. Le dépôt est celui du dossier courant (run-lot.sh lance gh depuis chaque dépôt).
+
+Runs scénarisés (étape CI) : si GH_CI désigne un fichier JSON {"<dépôt>": [essai, essai…]}, le run créé à
+la réouverture de la PR de ce dépôt suit ces essais ; chaque `gh run rerun` passe au suivant (le dernier reste). Un
+essai : {"conclusion": "failure", "jobs": {"<job>": "failure"}, "log": "<sortie de --log-failed>"}. Les `--jq` des
+commandes scénarisées passent par le vrai jq."""
 import datetime as dt
 import fcntl
 import json
 import os
 import subprocess
 import sys
+
+SCENARIO = json.load(open(os.environ["GH_CI"])) if os.environ.get("GH_CI") else {}
 
 a = sys.argv[1:]
 chemin = os.environ["GH_ETAT"]
@@ -31,6 +38,14 @@ def tete(branche):
     return sortie.split()[0] if sortie else ""
 
 
+def run(ident):
+    return next((x for x in etat["runs"] if x["depot"] == depot and str(x["id"]) == str(ident)), None)
+
+
+def essai(r):
+    return r["essais"][r["essai"]] if r.get("essais") else {}
+
+
 sortie = ""
 if a[:2] == ["pr", "list"]:
     p = [x for x in etat["prs"] if x["depot"] == depot and x["branche"] == opt("--head") and x["base"] == opt("--base")
@@ -49,15 +64,29 @@ elif a[:2] == ["pr", "reopen"]:
     p["ferme"] = False
     if "ci-en-pause" not in p["labels"]:  # la CI ne part que sans l'étiquette
         etat["runs"].append({"depot": depot, "id": 100 + len(etat["runs"]), "sha": tete(p["branche"]),
-                             "cree": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+                             "cree": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                             "essais": SCENARIO.get(depot, []), "essai": 0, "reruns": []})
 elif a[:2] == ["pr", "view"]:
     p = pr(a[2])
     sortie = tete(p["branche"]) if opt("--json") == "headRefOid" else "MERGEABLE"
 elif a[:2] == ["run", "list"]:
     if "first" in (opt("--jq") or ""):  # attente du verdict en fin de lot
         r = [x for x in etat["runs"] if x["depot"] == depot]
-        sortie = f"{r[-1]['id']} completed success" if r else "null null null"
-elif a[:2] in (["run", "cancel"], ["run", "rerun"], ["run", "view"]):
+        sortie = f"{r[-1]['id']} completed {essai(r[-1]).get('conclusion', 'success')}" if r else "null null null"
+elif a[:2] == ["run", "rerun"]:
+    r = run(a[2])
+    if r:
+        r["reruns"].append("failed" if "--failed" in a else "tout")
+        r["essai"] = min(r["essai"] + 1, max(len(r["essais"]) - 1, 0))
+elif a[:2] == ["run", "view"]:
+    r = run(a[2])
+    e = essai(r) if r else {}
+    if "--log-failed" in a:
+        sortie = e.get("log", "")
+    elif opt("--json") == "jobs" and r:
+        jobs = json.dumps({"jobs": [{"name": k, "conclusion": v} for k, v in e.get("jobs", {}).items()]})
+        sortie = subprocess.run(["jq", "-r", opt("--jq") or "."], input=jobs, capture_output=True, text=True).stdout.strip()
+elif a[:2] == ["run", "cancel"]:
     pass
 else:
     print("faux gh : commande inconnue " + " ".join(a), file=sys.stderr)

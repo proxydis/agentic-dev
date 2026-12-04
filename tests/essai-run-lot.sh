@@ -3,7 +3,8 @@
 # nus, un faux `claude` qui fait ce que chaque étape demande, un faux `gh` qui tient les PR et la CI, un faux `curl`
 # pour Trello. Deux lots : un premier lot à trois voies avec la fin jouée en script (relecture, partie mécanique rouge
 # puis verte après une passe de correction), puis sa reprise, sans script, relue sur son seul diff, puis deux reprises
-# avec script : commandes longues en forme ciblée, puis MECA_CIBLE=0 (retour arrière).
+# avec script : commandes longues en forme ciblée, puis MECA_CIBLE=0 (retour arrière), enfin l'étape CI face à des runs
+# rouges scénarisés (test instable relancé une fois).
 # Durée : trois minutes environ (chaque étape CI de fin de lot attend 60 s avant de lire un verdict).
 #   bash tests/essai-run-lot.sh      (sortie 0 = tout passe)
 #   RUN_LOT_ESSAI=/chemin/run-lot.sh bash tests/essai-run-lot.sh    essaie une copie d'atelier avant de l'installer
@@ -217,6 +218,54 @@ MECA_CIBLE=0 bash "$T/run-lot.sh" "$T/lot-r3" impl >/dev/null 2>&1
 verifier '[ $? -eq 0 ] && grep -q "étape FINB : commandes longues : tests complète" "$CHAINE_R3" && [ "$(wc -l <"$T/r2-complet")" -eq 1 ] && ! grep -q "forme ciblée" "$CHAINE_R3"' \
   "retour arrière : suite complète jouée, aucune forme ciblée"
 
+# ---------------------------------------------------------------- étape CI : test instable
+echo "7. étape CI : rouge de tests relancé une fois sur une tête verte en local, lignes INSTABLE"
+mkdir -p "$T/lot-ci"
+sed 's/PREFIX=essai-100/PREFIX=essai-100ci/' "$T/lot/lot.conf" >"$T/lot-ci/lot.conf"
+printf 'FINB FIN back - feat/1.0.0-lot release/1.0.0\nFINF FIN front - feat/1.0.0-lot release/1.0.0\n' >"$T/lot-ci/etapes.txt"
+echo 'ok | true' >"$T/lot-ci/fin-mecanique-back.txt"; echo 'ok | true' >"$T/lot-ci/fin-mecanique-front.txt"
+cp "$T/lot/common-back.md" "$T/lot/common-front.md" "$T/lot-ci/"
+CHAINE_CI=$T/logs/essai-100ci-impl-chain.log
+essai_ci() {  # <scénario JSON> [VAR=valeur…] : lance le lot (étapes déjà faites : seule l'étape CI tourne)
+  echo "$1" >"$T/ci.json"; shift
+  DEJA=$(cat "$CHAINE_CI" 2>/dev/null | wc -l)
+  env "$@" GH_CI="$T/ci.json" CI_PAS_S=1 bash "$T/run-lot.sh" "$T/lot-ci" impl >/dev/null 2>&1
+  tail -n +$((DEJA + 1)) "$CHAINE_CI" >"$T/ci-chaine.log"
+}
+relances() {  # <dépôt> : relances du dernier run de ce dépôt
+  python3 -I -c 'import json, sys; r = [x for x in json.load(open(sys.argv[1]))["runs"] if x["depot"] == sys.argv[2]]
+print(" ".join(r[-1].get("reruns", [])) or "aucune")' "$GH_ETAT" "$1"
+}
+ROUGE_TESTS_BACK='{"conclusion": "failure", "jobs": {"tests (2)": "failure", "quality": "success"}, "log": "tests (2)\tTests unitaires (tranche)\t2026-11-28T03:00:00Z FAILED tests/unit/test_delai.py::test_delai_08 - assert 0.81 < 0.8"}'
+essai_ci '{"back": ['"$ROUGE_TESTS_BACK"', {"conclusion": "success"}],
+  "front": [{"conclusion": "failure", "jobs": {"quality": "failure"}, "log": "quality\tLint (eslint)\t2026Z error no-unused-vars\nquality\tTests unitaires\t2026Z  FAIL  tests/unit/carte.test.ts > zoom"}, {"conclusion": "success"}]}'
+verifier 'grep -q "OK étape FINB : partie mécanique verte" "$T/ci-chaine.log" && [ -s "$T/logs/essai-100ci-meca-verte-back" ]' "têtes vertes en local notées"
+verifier 'grep -qE "CI : PR [0-9]+ \(back\) : INSTABLE tests/unit/test_delai.py::test_delai_08 \(rouge puis vert sans changement de code, run [0-9]+\)$" "$T/ci-chaine.log"' \
+  "back : ligne INSTABLE au format stable"
+verifier 'grep -qE "CI : PR [0-9]+ \(back\) : success, run" "$T/ci-chaine.log" && [ "$(relances back)" = failed ]' "back : verdict success après une seule relance des jobs rouges"
+verifier 'grep -qE "CI : PR [0-9]+ \(front\) : failure, run [0-9]+, jobs rouges : quality" "$T/ci-chaine.log" && [ "$(relances front)" = aucune ] && ! grep -qE "PR [0-9]+ \(front\) : INSTABLE" "$T/ci-chaine.log"' \
+  "front : rouge de lint (avec un test rouge) jamais relancé, failure"
+echo "8. étape CI : relance rouge (failure, une relance), tests non identifiés"
+essai_ci '{"back": ['"$ROUGE_TESTS_BACK"', '"$ROUGE_TESTS_BACK"'],
+  "front": [{"conclusion": "failure", "jobs": {"e2e": "failure"}, "log": "e2e\tTests navigateur (BLOQUANT)\t2026Z Le serveur lancé est mort pendant les tests."}, {"conclusion": "success"}]}'
+verifier 'grep -qE "CI : PR [0-9]+ \(back\) : failure, run [0-9]+, jobs rouges : tests \(2\)" "$T/ci-chaine.log" && [ "$(relances back)" = failed ] && ! grep -qE "PR [0-9]+ \(back\) : INSTABLE" "$T/ci-chaine.log"' \
+  "back : rouge aussi à la relance, failure comme avant, une seule relance"
+verifier 'grep -qE "CI : PR [0-9]+ \(front\) : INSTABLE \(tests non identifiés\) \(rouge puis vert sans changement de code, run [0-9]+\)$" "$T/ci-chaine.log" && grep -qE "CI : PR [0-9]+ \(front\) : success" "$T/ci-chaine.log"' \
+  "front : vert à la relance, « INSTABLE (tests non identifiés) »"
+echo "9. étape CI : CI_RELANCE_INSTABLE=0 ; rouge réseau puis tests : une seule relance en tout"
+RESEAU='{"conclusion": "failure", "jobs": {"e2e": "failure"}, "log": "e2e\tTests navigateur (BLOQUANT)\t2026Z ECONNRESET\ne2e\tTests navigateur (BLOQUANT)\t2026Z ✗ carte.e2e.mjs (3.0 s)"}'
+essai_ci '{"back": ['"$ROUGE_TESTS_BACK"', {"conclusion": "success"}], "front": ['"$RESEAU"', '"$RESEAU"', {"conclusion": "success"}]}' CI_RELANCE_INSTABLE=0
+verifier 'grep -qE "CI : PR [0-9]+ \(back\) : failure" "$T/ci-chaine.log" && [ "$(relances back)" = aucune ]' "back : retour arrière, aucune relance, failure"
+verifier 'grep -qE "CI : PR [0-9]+ \(front\) : failure" "$T/ci-chaine.log" && [ "$(relances front)" = failed ] && grep -q "rouge sans rapport avec le code" "$T/ci-chaine.log"' \
+  "front : relancé une fois pour le réseau, pas une seconde fois pour les tests"
+echo "10. étape CI : tête pas vérifiée verte en local, jamais relancée ; ids e2e et vitest lus"
+rm -f "$T/logs/essai-100ci-meca-verte-back"
+essai_ci '{"back": ['"$ROUGE_TESTS_BACK"', {"conclusion": "success"}],
+  "front": [{"conclusion": "failure", "jobs": {"e2e": "failure", "quality": "failure"}, "log": "e2e\tTests navigateur (BLOQUANT)\t2026Z ✗ carte.e2e.mjs (3.0 s)\nquality\tTests unitaires (vitest)\t2026Z  FAIL  tests/unit/carte.test.ts > Carte > zoom"}, {"conclusion": "success"}]}'
+verifier 'grep -qE "CI : PR [0-9]+ \(back\) : failure" "$T/ci-chaine.log" && [ "$(relances back)" = aucune ]' "back : tête sans partie mécanique verte, pas de relance"
+verifier 'grep -qE "PR [0-9]+ \(front\) : INSTABLE carte.e2e.mjs \(rouge puis" "$T/ci-chaine.log" && grep -qE "PR [0-9]+ \(front\) : INSTABLE tests/unit/carte.test.ts > Carte > zoom \(rouge puis" "$T/ci-chaine.log"' \
+  "front : une ligne par test (e2e et vitest)"
+
 echo
-if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; tail -n 15 "${CHAINE_R2:-/dev/null}" 2>/dev/null; fi
+if [ "$ECHECS" -eq 0 ]; then echo "TOUT PASSE"; else echo "$ECHECS échec(s) ; journaux :"; tail -n 40 "$CHAINE" 2>/dev/null; tail -n 15 "${CHAINE_R:-/dev/null}" 2>/dev/null; tail -n 15 "${CHAINE_R2:-/dev/null}" 2>/dev/null; tail -n 30 "${CHAINE_CI:-/dev/null}" 2>/dev/null; fi
 [ "$ECHECS" -eq 0 ]
