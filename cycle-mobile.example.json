@@ -1,0 +1,81 @@
+{
+  "_lisez_moi": "Modèle de configuration de cycle-mobile. Copier en cycle-mobile.json (non versionné) et remplacer chaque valeur. Détail des clés : mobile/CYCLE-MOBILE.md, « Configuration ».",
+  "humain": {
+    "nom": "Camille",
+    "slack_id": "U0000000000"
+  },
+  "agents": {
+    "dev": {"id": "dev", "nom": "Dev"},
+    "relecteur": {"id": "relecteur", "nom": "Relecteur"},
+    "relais": {"id": "mainteneur", "nom": "Mainteneur"}
+  },
+  "openclaw_bin": "openclaw",
+  "depot": {
+    "github": "mon-org/app-mobile",
+    "workflow": "mobile.yml",
+    "entree_dispatch": "projet=release",
+    "jobs_requis_push": ["quality", "android", "sonar"],
+    "job_principal": "quality",
+    "etapes_gate": {"sonar": "Quality Gate (bloquant)"},
+    "motif_check_xcode": "PR et release"
+  },
+  "etiquette_pause": "ci-en-pause",
+  "outils": {
+    "juge_ci": ".github/scripts/juge_ci.py",
+    "file_ipad": "ios/outils/file_ipad.py",
+    "compiler_ipa": "ios/outils/compiler_ipa.py",
+    "parcours": "commun/scenarios"
+  },
+  "veilleur": {
+    "service": "ipad-veilleur.service",
+    "worktree": "~/app-mobile-veilleur",
+    "etat": "~/.local/state/app-mobile/ipad",
+    "verrou": null
+  },
+  "fichier_env_asc": "~/.config/app-mobile/asc.env",
+  "nom_appli_essai": "l'application d'essai",
+  "series_defaut": ["D"],
+  "parcours_defaut": ["demarrage"],
+  "runners": ["runner-mobile-1", "runner-mobile-2"],
+  "disque_min_gio": 20,
+  "periode_xcode_cloud_debut": null,
+  "quota_xcode_cloud_h": 25,
+  "seuil_xcode_cloud_h": 20,
+  "applis": {"ios": "iOS", "commun": "Commun", "android": "Android", "ios/commun": "iOS/Commun", "outils": "Outils"},
+  "fichiers_version": [
+    {"chemin": "ios/project.yml", "motif": "MARKETING_VERSION: \"(?P<v>[^\"]+)\""},
+    {"chemin": "commun/coeur/Cargo.toml", "motif": "^version = \"(?P<v>[^\"]+)\"", "cargo_lock": "commun/Cargo.lock"},
+    {"chemin": "android/app/build.gradle.kts", "motif": "versionName = \"(?P<v>[^\"]+)\""},
+    {"chemin": "CHANGELOG.md", "type": "changelog", "facultatif": true}
+  ],
+  "trello": {
+    "tableau": "<id du tableau>",
+    "listes": {
+      "not_ready": "<id de la liste Not Ready>",
+      "standby": "<id de la liste Standby>",
+      "wip": "<id de la liste Work in progress>",
+      "waiting": "<id de la liste Waiting for review>",
+      "review": "<id de la liste Under review>",
+      "finished": "<id de la liste Finished>",
+      "blocked": "<id de la liste Blocked>",
+      "archived": "<id de la liste Archived>",
+      "canceled": "<id de la liste Canceled>"
+    },
+    "etiquettes_gravite": {
+      "critique": "<id de l'étiquette>",
+      "important": "<id de l'étiquette>",
+      "normal": "<id de l'étiquette>",
+      "faible": "<id de l'étiquette>",
+      "cosmetique": "<id de l'étiquette>"
+    }
+  },
+  "doc_procedure": null,
+  "grille_revue": "GRILLE-REVUE.md",
+  "grille_mobile": "mobile/GRILLE-MOBILE.md",
+  "max_aller_retours": 5,
+  "revue_report_non_bloquants": 2,
+  "max_voie_courte": 3,
+  "motif_voie_courte": "^(\\.github/|docs/|scenarios/)|(^|/)[^/]*Tests/|Tests\\.swift$|(^|/)commun/.*/tests/|^commun/tests/|(^|/)src/test/|(^|/)scenarios/|\\.md$",
+  "motif_hors_voie_courte": "UITests(/|\\.swift$)",
+  "slack_archives": "https://mon-espace.slack.com/archives"
+}

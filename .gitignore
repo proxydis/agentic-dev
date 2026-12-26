@@ -1,5 +1,6 @@
 # configuration privée de la machine (identifiants Trello, Slack, GitHub, chemins)
 cycle-lot.json
+cycle-mobile.json
 run-lot.conf
 regles-arbitrage.md
 # état d'exécution
