@@ -1,0 +1,11 @@
+# Toutes les 2 min après la fin du passage précédent : jamais deux veilles mobiles en même temps.
+[Unit]
+Description=Relais du cycle de lot mobile, toutes les 2 min
+
+[Timer]
+OnBootSec=4min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

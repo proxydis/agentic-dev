@@ -1,0 +1,16 @@
+# Relais du cycle de lot mobile : lance `cycle-mobile veille` (réveils planifiés par les commandes des agents, juge de
+# CI, file du veilleur iPad, livraison, relances, alertes à l'humain). Séparé de cycle-lot-relais.service : l'un ne peut
+# pas bloquer l'autre. Installation : mobile/CYCLE-MOBILE.md.
+[Unit]
+Description=Relais du cycle de lot mobile (cycle-mobile veille)
+
+[Service]
+Type=oneshot
+# Adapter le chemin du dépôt ; openclaw et gh doivent être dans ce PATH.
+ExecStart=/usr/bin/python3 -I %h/agentic-dev/cycle-mobile veille
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Le passage s'arrête de juger après 6 min (CYCLE_MOBILE_BUDGET_VEILLE_S) pour écrire son état avant ce plafond.
+TimeoutStartSec=10min
+Nice=5
+MemoryHigh=900M
+MemoryMax=1300M

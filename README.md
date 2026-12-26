@@ -2,7 +2,7 @@
 
 *[Version française](README.fr.md)*
 
-Two tools that let two AI agents, a developer and a reviewer, build, review and ship a batch of cards, from
+Tools that let two AI agents, a developer and a reviewer, build, review and ship a batch of cards, from
 "start batch 1.0.0" to validation in production. The human starts the batch and only comes back for the decisions
 that are theirs to make.
 
@@ -14,7 +14,10 @@ that are theirs to make.
   through commands, and a systemd relay that wakes each agent when its turn comes and owns every wait (CI,
   deployments).
 
-Both tools were written for [OpenClaw](https://docs.openclaw.ai) agents working in Slack, on two GitHub repositories
+- **`cycle-mobile`** and **`run-lot-mobile.sh`**: the same for a mobile application (iOS, Android, shared code), with
+  tests on an iPad that is only plugged in from time to time ([Mobile batches](#mobile-batches)).
+
+These tools were written for [OpenClaw](https://docs.openclaw.ai) agents working in Slack, on two GitHub repositories
 (back and front), with a Trello board. Everything specific to an installation lives in unversioned configuration files.
 The scripts, their messages and the prompts they build are in French.
 
@@ -525,6 +528,28 @@ as a relay error.
 5. The shared review grid is [`GRILLE-REVUE.md`](GRILLE-REVUE.md), and the arbitration rules
    [`regles-arbitrage.example.md`](regles-arbitrage.example.md), to copy as `regles-arbitrage.md`.
 
+## Mobile batches
+
+`cycle-mobile` and `run-lot-mobile.sh` drive the `M<x.y.z>` batches of a mobile application, in a single GitHub
+repository. They follow the principles of `cycle-lot` and `run-lot.sh` (one state per batch, a relay that owns the waits,
+one card per pass) and share nothing with them but the pass slots and the machine locks: a web batch and a mobile batch
+can run together. What differs:
+
+- **Three lanes, three PRs**: iOS, shared code, Android, each with its branch and worktree, in draft and with CI paused
+  until the hand is passed.
+- **A bench on the iPad**: a PR that changes the compiled application is merged only after a green bench on its head,
+  played by a watcher when the iPad is plugged in. The bench runs during the review; a missing iPad never stops the batch
+  (a reminder every 48 h), and the human can waive it in writing.
+- **Delivery without an agent**: after the CI of the release and its bench, the relay opens, checks and merges the PRs to
+  `master` then `develop`, has the test application built and installs it; the reviewer judges the validation runs.
+- **Builds are counted**: one per hand-over, a notice at 80% of the quota, a stop at the threshold.
+- **Quota pause**: a Claude limit pauses the batch until the announced time, without nudging anyone.
+
+The CI judge, the watcher queue and the application build live in the application repository: their interface is described
+in [`mobile/CYCLE-MOBILE.md`](mobile/CYCLE-MOBILE.md) (in French), with the steps, the commands, the configuration
+([`cycle-mobile.example.json`](cycle-mobile.example.json)) and the installation. A sample batch folder is in
+[`exemple-lot-mobile/`](exemple-lot-mobile).
+
 ## Requirements
 
 Linux with user-mode systemd (cgroups v2), Python 3.11 or later (standard library only), bash, git, an authenticated
@@ -545,10 +570,12 @@ bash tests/essai-cible-tests.sh        # cible-tests.py: test selection, reduced
 bash tests/essai-run-reel.sh           # run-reel.sh: parallel passes, scripted lists first
 bash tests/essai-debut-job.sh          # ci-runner/debut-job.sh: simulated local CI lock
 python3 -I tests/essai-garde-passe.py  # garde-passe.py: what the pass guard refuses and lets through
+python3 -I tests/scenario-mobile.py -j 4  # cycle-mobile: every step and transition, outages, missing iPad (~2 min)
+bash tests/essai-run-lot-mobile.sh     # run-lot-mobile.sh: lanes, quota pause, end of lane, shared slots
 ```
 
-None calls a real service: fake `gh`, `openclaw`, `systemctl`, `claude` and `curl` commands, a fake evidence launcher
-and a fake Trello API share a JSON world.
+None calls a real service: fake `gh`, `openclaw`, `systemctl`, `claude` and `curl` commands, a fake evidence launcher,
+a fake Trello API, a fake CI judge and a fake iPad watcher share a JSON world.
 
 ## License
 
