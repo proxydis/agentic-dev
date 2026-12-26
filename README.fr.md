@@ -2,7 +2,7 @@
 
 *[English version](README.md)*
 
-Deux outils pour faire développer, relire et livrer un lot de cartes par deux agents IA, un développeur et un
+Des outils pour faire développer, relire et livrer un lot de cartes par deux agents IA, un développeur et un
 relecteur, de « lance le lot 1.0.0 » jusqu'à la validation en production. L'humain lance le lot et ne revient que
 pour les décisions qu'il est seul à pouvoir prendre.
 
@@ -13,7 +13,10 @@ pour les décisions qu'il est seul à pouvoir prendre.
   font avancer par des commandes, et un relais systemd qui les réveille à leur tour et tient seul toutes les attentes
   (CI, déploiements).
 
-Les deux outils ont été écrits pour des agents [OpenClaw](https://docs.openclaw.ai) qui travaillent dans Slack, sur
+- **`cycle-mobile`** et **`run-lot-mobile.sh`** : les mêmes pour une application mobile (iOS, Android, code commun),
+  avec les essais sur un iPad branché de temps en temps ([Lots mobiles](#lots-mobiles)).
+
+Ces outils ont été écrits pour des agents [OpenClaw](https://docs.openclaw.ai) qui travaillent dans Slack, sur
 deux dépôts GitHub (back et front), avec un tableau Trello. Tout ce qui est propre à une installation passe par des
 fichiers de configuration non versionnés.
 
@@ -533,6 +536,29 @@ comme une erreur du relais.
 5. La grille de revue commune est [`GRILLE-REVUE.md`](GRILLE-REVUE.md), et les règles d'arbitrage
    [`regles-arbitrage.example.md`](regles-arbitrage.example.md), à copier en `regles-arbitrage.md`.
 
+## Lots mobiles
+
+`cycle-mobile` et `run-lot-mobile.sh` conduisent les lots `M<x.y.z>` d'une application mobile, dans un seul dépôt GitHub.
+Ils reprennent les principes de `cycle-lot` et `run-lot.sh` (un état par lot, un relais qui tient les attentes, une carte
+par passe) sans rien partager avec eux que les créneaux de passes et les verrous de la machine : un lot web et un lot
+mobile peuvent tourner ensemble. Ce qui change :
+
+- **Trois voies, trois PR** : iOS, commun, Android, chacune avec sa branche et son worktree, en brouillon et CI en pause
+  jusqu'au passage de main.
+- **Un banc sur l'iPad** : une PR qui change l'application compilée n'est mergée qu'après un banc vert sur sa tête, joué
+  par un veilleur quand l'iPad est branché. Le banc tourne pendant la revue ; un iPad absent n'arrête jamais le lot
+  (rappel toutes les 48 h), et l'humain peut y déroger par écrit.
+- **Livraison sans geste d'agent** : après la CI de la release et son banc, le relais ouvre, contrôle et merge les PR vers
+  `master` puis `develop`, fait compiler l'application d'essai et l'installe ; le relecteur juge les parcours de
+  validation.
+- **Compilations comptées** : une seule par passage de main, avis à 80 % du quota, arrêt au seuil.
+- **Pause sur quota** : une limite de Claude met le lot en pause jusqu'à l'heure annoncée, sans relancer personne.
+
+Le juge de CI, la file du veilleur et la compilation de l'application vivent dans le dépôt de l'application : leur
+interface est décrite dans [`mobile/CYCLE-MOBILE.md`](mobile/CYCLE-MOBILE.md), avec les étapes, les commandes, la
+configuration ([`cycle-mobile.example.json`](cycle-mobile.example.json)) et l'installation. Un exemple de dossier de lot
+est dans [`exemple-lot-mobile/`](exemple-lot-mobile).
+
 ## Prérequis
 
 Linux avec systemd en mode utilisateur (cgroups v2), Python 3.11 ou plus (bibliothèque standard seule), bash, git,
@@ -553,10 +579,12 @@ bash tests/essai-cible-tests.sh        # cible-tests.py : sélection des tests, 
 bash tests/essai-run-reel.sh           # run-reel.sh : passes parallèles, listes scriptées d'abord
 bash tests/essai-debut-job.sh          # ci-runner/debut-job.sh : verrou de la CI locale simulé
 python3 -I tests/essai-garde-passe.py  # garde-passe.py : ce que le garde des passes refuse et laisse passer
+python3 -I tests/scenario-mobile.py -j 4  # cycle-mobile : chaque étape et chaque transition, pannes, iPad absent (~2 min)
+bash tests/essai-run-lot-mobile.sh     # run-lot-mobile.sh : voies, pause sur quota, fin de voie, créneaux partagés
 ```
 
-Aucun n'appelle un vrai service : de faux `gh`, `openclaw`, `systemctl`, `claude`, `curl`, un faux lanceur de preuves
-et une fausse API Trello tiennent un monde en JSON.
+Aucun n'appelle un vrai service : de faux `gh`, `openclaw`, `systemctl`, `claude`, `curl`, un faux lanceur de preuves,
+une fausse API Trello, un faux juge de CI et un faux veilleur iPad tiennent un monde en JSON.
 
 ## Licence
 
