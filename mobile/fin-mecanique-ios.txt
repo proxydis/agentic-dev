@@ -1,0 +1,6 @@
+# Partie mécanique de la fin d'une voie iOS, jouée par fin-mecanique.sh (format : son en-tête) dans le worktree de la
+# voie. Exemple à remplacer par les commandes de la CI du dépôt qui se jouent sous Linux ; la compilation iOS reste à la
+# CI. Une commande dont le dossier est absent est verte (test ! -d … ||).
+swiftlint sortie2=non-joue | command -v swiftlint >/dev/null || exit 2; test ! -d ios || { cd ios && swiftlint lint --strict --quiet --no-cache; }
+coeur-linux long     | test ! -f ios/Coeur/Package.swift || TMPDIR=$T swift test --package-path ios/Coeur --scratch-path "$T/coeur" -j $W
+outillage-tests      | test ! -d ios/outils/tests || python3 -m unittest discover -s ios/outils/tests

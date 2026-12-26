@@ -1,0 +1,6 @@
+# Partie mécanique de la fin d'une voie « commun » (cœur Rust partagé), jouée par fin-mecanique.sh (format : son en-tête)
+# dans le worktree de la voie. Exemple à remplacer par les commandes de la CI du dépôt.
+cargo-fmt            | test ! -f commun/Cargo.toml || cargo fmt --manifest-path commun/Cargo.toml --all --check
+cargo-clippy long    | test ! -f commun/Cargo.toml || cargo clippy --manifest-path commun/Cargo.toml --workspace --all-targets --locked -- -D warnings
+cargo-test long      | test ! -f commun/Cargo.toml || cargo test --manifest-path commun/Cargo.toml --workspace --locked
+cargo-audit sortie2=non-joue | test ! -f commun/Cargo.lock || { command -v cargo-audit >/dev/null || exit 2; cargo-audit audit --file commun/Cargo.lock; }

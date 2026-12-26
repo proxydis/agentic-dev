@@ -1,0 +1,4 @@
+# Partie mécanique de la fin d'une voie Android, jouée par fin-mecanique.sh (format : son en-tête) dans le worktree de la
+# voie. Exemple à remplacer par les commandes de la CI du dépôt.
+sdk sortie2=non-joue | test -n "${ANDROID_HOME:-}" || exit 2
+gradle long apres=sdk | test ! -d android || { cd android && bash gradlew --no-daemon --console=plain -q test lint assembleDebug; }

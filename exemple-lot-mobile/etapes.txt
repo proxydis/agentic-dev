@@ -1,0 +1,5 @@
+# <id> <voie A|B|C> <carte|-> [apres=<id>] [xcode=<n>]     A = ios, B = commun, C = android (APPLI_C)
+B2 B 2
+# A1 attend le code commun de B2 ; une compilation sur machine Apple au plus
+A1 A 1 apres=B2 xcode=1
+C3 C 3 apres=B2
